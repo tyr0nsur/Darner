@@ -191,6 +191,20 @@
           "sha256": "9e87a4055995178c665882245b51cc4e1c691ecaaccebc61202e18151990abf0"
         }
       ]
+    },
+    {
+      "tag": "v2026.12.12.02",
+      "name": "Darner v2026.12.12.02",
+      "body": "# Darner v2026.12.12.02\n\n**Ray Reconstruction**\n- F1 > Picture > Ray tracing has a **Ray Reconstruction (DLSS)** row (on/off) and a **Ray Reconstruction preset** row (auto, D, E). Both take effect at the next start.\n- Ray Reconstruction now uses its own current model file. If it is missing, darner offers the NVIDIA download again at start (before, it fell back to the driver's older copy). `darner.exe get-dlss` fetches it too.\n- Reflections with Ray Reconstruction no longer follow a fixed sampling pattern, which could show as stripes on windows and other reflections (thanks paales).\n- Fewer fallbacks from Ray Reconstruction to plain DLSS.\n\n**Fixed**\n- 8 GB cards: the automatic streaming budget no longer refuses loads the game needs, so fewer stalls and smoother frames. `DARNER_STREAM_HARD_CAP=1` brings the old cap back.\n- No crash when the upscaler is changed in F1 while the game is still starting.\n- Squares on the water on NVIDIA cards.\n- The F3 panel is cut to fit the screen instead of disappearing when it grows too tall.\n- An unfinished pipeline preload is tried again instead of being marked done.\n- Zip logs keeps saved support ZIPs and collects each log folder only once.\n- `DARNER_SUBRENDER_WORKERS=auto` now gives the most recording threads.\n\n**Changed**\n- On Windows, the launcher console closes after a normal start (it stays open under Wine/Proton and for commands).\n- New opt-in switches: `DARNER_NATIVE_1440P=1` draws the scene at full 3840x2160 with Upscaler off at a 4K output; `DARNER_AMBIENT_ONCE=subtract` for ambient light.\n\n**Known issues**\n- With \"Dark screen edges\" and \"Screen overlay\" turned off, square blocks can show around treetops against the sky. Turn them back on in F1 for a clean picture.\n- At a full 4K render size (DLSS/FSR \"native\" at 4K, or the new native switch), some players see a shadow overlay. DLSS/FSR \"quality\" at 4K looks clean.\n\nPut `darner.exe` where the old one was and start it. Settings carry over.\n\n**Feedback and known issues: discussion #976**\n\nsha256 of darner.exe: 854c23402c4463e1656853d921a5cddf9bfa9ca320fa64db297d02f5239bd314\n",
+      "prerelease": false,
+      "published": "2026-12-12T15:56:56Z",
+      "assets": [
+        {
+          "name": "darner.exe",
+          "size": 41270784,
+          "sha256": "854c23402c4463e1656853d921a5cddf9bfa9ca320fa64db297d02f5239bd314"
+        }
+      ]
     }
   ],
   "refs": [
@@ -235,6 +249,7 @@
     "refs/tags/v2026.12.10.05",
     "refs/tags/v2026.12.11.01",
     "refs/tags/v2026.12.11.02",
-    "refs/tags/v2026.12.12.01"
+    "refs/tags/v2026.12.12.01",
+    "refs/tags/v2026.12.12.02"
   ]
 }
