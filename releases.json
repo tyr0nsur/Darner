@@ -205,6 +205,20 @@
           "sha256": "854c23402c4463e1656853d921a5cddf9bfa9ca320fa64db297d02f5239bd314"
         }
       ]
+    },
+    {
+      "tag": "v2026.12.12.03",
+      "name": "Darner v2026.12.12.03",
+      "body": "# Darner v2026.12.12.03\n\n**New**\n- F1 > Picture > Ray tracing: **Reflection quality** for Ray Reconstruction. It sets how many pixels trace a reflection ray each frame: low a quarter, medium half (default), high three quarters, ultra all. Higher looks cleaner, lower is faster. Changes live.\n- **Photo studio saves work.** Each saved photo is also written as a PNG to the Darner folder's `screenshots` (`%LOCALAPPDATA%\\darner\\screenshots`).\n\n**Faster**\n- Less CPU work per frame: fewer locks and memory allocations when lists are submitted, cheaper fence waits, batched barriers, skipped texture writes that the next one replaces, shared ray-tracing geometry decodes, a faster shadow copy scan and faster shader-cache hits.\n\n**Fixed**\n- F1 shows game settings that a section names even when the game marks them untested (Reflection quality was missing from Ray tracing).\n\n**Known issues**\n- With \"Dark screen edges\" and \"Screen overlay\" turned off, square blocks can show around treetops against the sky. Turn them back on in F1 for a clean picture.\n- At a full 4K render size (DLSS/FSR \"native\" at 4K, or `DARNER_NATIVE_1440P=1`), some players see a shadow overlay. DLSS/FSR \"quality\" at 4K looks clean.\n- Ray Reconstruction on/off takes effect at the next start.\n\nPut `darner.exe` where the old one was and start it. Settings carry over.\n\n**Feedback and known issues: discussion #976**\n\nsha256 of darner.exe: 689958981de7d5d15a6807651ea147c9c063bee49de99a92bed54b1c8d3b1ded\n",
+      "prerelease": false,
+      "published": "2026-12-12T18:36:25Z",
+      "assets": [
+        {
+          "name": "darner.exe",
+          "size": 41252864,
+          "sha256": "689958981de7d5d15a6807651ea147c9c063bee49de99a92bed54b1c8d3b1ded"
+        }
+      ]
     }
   ],
   "refs": [
@@ -250,6 +264,7 @@
     "refs/tags/v2026.12.11.01",
     "refs/tags/v2026.12.11.02",
     "refs/tags/v2026.12.12.01",
-    "refs/tags/v2026.12.12.02"
+    "refs/tags/v2026.12.12.02",
+    "refs/tags/v2026.12.12.03"
   ]
 }
