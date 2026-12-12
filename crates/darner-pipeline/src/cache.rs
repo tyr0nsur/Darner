@@ -13,11 +13,18 @@ pub struct CacheKey(blake3::Hash);
 
 impl CacheKey {
     pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
+        Self::from_parts(converter, &[input])
+    }
+
+    /// Same key as concatenating the slices, without the temporary buffer.
+    pub fn from_parts(converter: &dyn Converter, parts: &[&[u8]]) -> Self {
         let mut h = blake3::Hasher::new();
         h.update(converter.id().as_bytes());
         h.update(&[0]);
         h.update(&converter.version().to_le_bytes());
-        h.update(input);
+        for part in parts {
+            h.update(part);
+        }
         CacheKey(h.finalize())
     }
 
@@ -247,6 +254,15 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn split_keys_match_existing_cache_files() {
+        let bytes = vec![0x5a; 65537];
+        for cut in [0, 32, 66, 1024, 65537] {
+            let parts = [&bytes[..cut], &[][..], &bytes[cut..]];
+            assert_eq!(CacheKey::from_parts(&KeyHelper, &parts), CacheKey::new(&KeyHelper, &bytes));
+        }
     }
 
     struct KeyHelper;

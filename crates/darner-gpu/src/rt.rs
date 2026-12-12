@@ -3071,6 +3071,48 @@ mod indexed_table_tests {
     }
 }
 
+// Only immutable input reads within a single record_jobs call share a
+// decode. The source address alone is insufficient (bias, layout, count).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum DecodeKey {
+    Indices((u64, u64), u32, bool),
+    Positions((u64, u64), u32, u32),
+}
+
+fn decode_plan(keys: impl Iterator<Item = DecodeKey>) -> (u64, Vec<(u64, bool)>) {
+    let mut seen = std::collections::HashMap::new();
+    let mut bytes = 0;
+    let mut plan = Vec::new();
+    for key in keys {
+        let size = match key {
+            DecodeKey::Indices(_, n, _) => decoded_indices(n),
+            DecodeKey::Positions(_, n, _) => (u64::from(n) * 12).next_multiple_of(256),
+        };
+        let mut first = false;
+        let offset = *seen.entry(key).or_insert_with(|| {
+            first = true;
+            let at = bytes;
+            bytes += size;
+            at
+        });
+        plan.push((offset, first));
+    }
+    (bytes, plan)
+}
+
+#[test]
+fn decode_reuse_is_limited_to_identical_inputs_in_one_batch() {
+    use DecodeKey::*;
+    let a = Indices((256, 0), 3, false);
+    let b = Positions((256, 0), 3, 16);
+    let keys = [a, b, a, Indices((256, 0), 3, true), Indices((256, 1), 3, false),
+        Positions((256, 0), 3, 12), Positions((256, 0), 4, 16), b];
+    let (bytes, plan) = decode_plan(keys.into_iter());
+    assert_eq!(bytes, 6 * 256);
+    assert_eq!(plan, [(0,true),(256,true),(0,false),(512,true),(768,true),(1024,true),(1280,true),(256,false)]);
+    assert_eq!(decode_plan([a].into_iter()).1, [(0, true)]);
+}
+
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
     let _zone = darner_tracy::zone!("ray tracing: host structure builds recorded");
@@ -3081,13 +3123,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // Decoded indices ([`decoded_indices`]) and positions (12 bytes a vertex): one buffer for
     // the call.
-    let decoded: u64 = jobs
-        .iter()
-        .flat_map(|j| {
-            let indices = j.decodes.iter().map(|d| decoded_indices(d.2));
-            indices.chain(j.positions.iter().map(|p| (u64::from(p.2) * 12).next_multiple_of(256)))
-        })
-        .sum();
+    let indices = jobs.iter().flat_map(|j| j.decodes.iter().map(|&(_, src, n, swap)| DecodeKey::Indices(src, n, swap)));
+    let positions = jobs.iter().flat_map(|j| j.positions.iter().map(|&(_, src, n, stride)| DecodeKey::Positions(src, n, stride)));
+    let (decoded, plan) = decode_plan(indices.chain(positions));
+    let mut offsets = plan.into_iter();
     let mut passes = false;
     let mut written: Vec<ID3D12Resource> = Vec::new();
     if decoded > 0
@@ -3095,12 +3134,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     {
         // SAFETY: a live buffer.
         let base = unsafe { out.GetGPUVirtualAddress() };
-        let mut at = 0u64;
         if jobs.iter().any(|j| !j.decodes.is_empty()) {
+            crate::cardzones::own(l, "layer: RT packed indices");
             ready.decode.bind(l);
         }
         for job in &mut jobs {
             for &(g, (source, bias), triangles, swap) in &job.decodes {
+                let (at, first) = offsets.next().expect("one offset per geometry input");
+                if !first {
+                    job.geometries[g].Anonymous.Triangles.IndexBuffer = base + at;
+                    continue;
+                }
                 // SAFETY: an open list, live buffers (the copy is held by the list).
                 unsafe {
                     let constants = [triangles, u32::from(swap), bias as u32, 0];
@@ -3110,15 +3154,20 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
                     job.geometries[g].Anonymous.Triangles.IndexBuffer = base + at;
                 }
-                at += decoded_indices(triangles);
                 C[C_DECODED].fetch_add(1, Ordering::Relaxed);
             }
         }
         if jobs.iter().any(|j| !j.positions.is_empty()) {
+            crate::cardzones::own(l, "layer: RT vertex decode");
             ready.positions.bind(l);
         }
         for job in &mut jobs {
             for &(g, (source, bias), vertices, stride) in &job.positions {
+                let (at, first) = offsets.next().expect("one offset per geometry input");
+                if !first {
+                    job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = base + at;
+                    continue;
+                }
                 // SAFETY: an open list, live buffers (the copy is held by the list).
                 unsafe {
                     let constants = [vertices, stride, bias as u32, 0];
@@ -3128,7 +3177,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     l.list.Dispatch(vertices.div_ceil(64).max(1), 1, 1);
                     job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = base + at;
                 }
-                at += (u64::from(vertices) * 12).next_multiple_of(256);
                 C[C_POSITIONS].fetch_add(1, Ordering::Relaxed);
                 C[C_POSITION_VERTICES].fetch_add(u64::from(vertices), Ordering::Relaxed);
             }
@@ -3175,6 +3223,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
         // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
         unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+        crate::cardzones::own(l, "layer: RT instance preparation");
         ready.copies.instances.bind(l);
         l.hold(Box::new(array.clone()));
         #[cfg(feature = "diagnostics")]

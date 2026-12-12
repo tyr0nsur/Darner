@@ -457,29 +457,35 @@ impl Plan {
         use darner_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
         let host = &t.host;
         let mut biased = [0u64; 4];
-        for u in host.user_data.iter().filter(|u| u.root == RootType::Other(USER_VIEW_BIAS)) {
-            biased[usize::from(u.slot / 64)] |= 1 << (u.slot % 64);
-        }
         let mut structure_user = [None; sites::RTAS_VIEWS as usize];
-        for (k, user) in structure_user.iter_mut().enumerate() {
-            *user = host
-                .user_data
-                .iter()
-                .find(|u| u.root == RootType::Other(sites::USER_RTAS + k as u32))
-                .map(|u| (u.slot, u.dword));
+        for u in &host.user_data {
+            if let RootType::Other(code) = u.root {
+                if code == USER_VIEW_BIAS {
+                    biased[usize::from(u.slot / 64)] |= 1 << (u.slot % 64);
+                }
+                if let Some(entry) = structure_user.get_mut(code.wrapping_sub(sites::USER_RTAS) as usize) {
+                    entry.get_or_insert((u.slot, u.dword));
+                }
+            }
         }
         let table_used: Vec<_> = t.used.iter().filter(|u| u.root == RootType::Table).copied().collect();
-        let mut slots: Vec<u8> = host
-            .user_data
-            .iter()
-            .filter(|u| u.root == RootType::Table)
-            .map(|u| u.slot)
+        // Unique slots in ascending order, without allocating and sorting duplicates.
+        let mut slots = [0u64; 4];
+        for slot in host.user_data.iter().filter(|u| u.root == RootType::Table).map(|u| u.slot)
             .chain(table_used.iter().map(|u| u.slot))
-            .collect();
-        slots.sort_unstable();
-        slots.dedup();
-        let tables = slots
-            .into_iter()
+        {
+            slots[usize::from(slot / 64)] |= 1 << (slot % 64);
+        }
+        let tables = slots.into_iter().enumerate().flat_map(|(word, mut bits)| {
+            std::iter::from_fn(move || {
+                if bits == 0 {
+                    return None;
+                }
+                let slot = word * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                Some(slot as u8)
+            })
+        })
             .map(|slot| {
                 let used: Vec<_> = table_used.iter().filter(|u| u.slot == slot).copied().collect();
                 let mut named = Vec::new();

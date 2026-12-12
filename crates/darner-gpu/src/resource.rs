@@ -2090,12 +2090,21 @@ impl HostTexture {
     /// so far ([`HostTexture::layouts`]), as barrier ranges: the whole
     /// texture, or each subresource by its index.
     pub(crate) fn layouts(&self) -> Vec<([u32; 6], u32)> {
+        self.layout_snapshot().collect()
+    }
+
+    pub(crate) fn first_layout(&self) -> u32 {
         let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
-        if layouts.each.is_empty() {
-            vec![(crate::barriers::WHOLE, layouts.all)]
-        } else {
-            layouts.each.iter().enumerate().map(|(i, &layout)| ([i as u32, 0, 0, 0, 0, 0], layout)).collect()
-        }
+        layouts.each.first().copied().unwrap_or(layouts.all)
+    }
+
+    // Copy only layout words under the lock. Expand subresource ranges after release.
+    pub(crate) fn layout_snapshot(&self) -> impl Iterator<Item = ([u32; 6], u32)> + use<> {
+        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        let whole = layouts.each.is_empty().then_some((crate::barriers::WHOLE, layouts.all));
+        let each = layouts.each.clone();
+        drop(layouts);
+        whole.into_iter().chain(each.into_iter().enumerate().map(|(i, layout)| ([i as u32, 0, 0, 0, 0, 0], layout)))
     }
 
     /// A barrier of the title's in a list now submitted leaves the

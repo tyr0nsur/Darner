@@ -75,7 +75,10 @@ impl std::fmt::Debug for Shader {
 }
 
 /// Every container seen, by full content hash.
-static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+// Independent shader workers can intern unrelated containers concurrently.
+// The full key still determines identity and exactly one translation cell.
+type ShaderShard = Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>>;
+static SHADERS: [ShaderShard; 32] = [const { Mutex::new(None) }; 32];
 
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
@@ -101,7 +104,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 
 /// `full` was computed from these bytes, not from a pipeline's short recorded name.
 fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<Shader> {
-    let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+    let shard = usize::from(full.as_bytes()[0]) % SHADERS.len();
+    let mut shaders = SHADERS[shard].lock().unwrap_or_else(|e| e.into_inner());
     shaders
         .get_or_insert_with(HashMap::new)
         .entry(*full.as_bytes())

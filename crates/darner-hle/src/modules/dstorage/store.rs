@@ -602,8 +602,48 @@ pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<
     })
 }
 
+// Learn sequential runs independently on each storage worker. The first
+// two records and all random/large reads use the exact requested length.
+#[derive(Default)]
+struct Ahead {
+    end: Option<u64>,
+    base: u64,
+    bytes: Vec<u8>,
+    valid: usize,
+    streak: u8,
+}
+
+impl Ahead {
+    fn read(&mut self, file: &std::fs::File, out: &mut [u8], at: u64) -> std::io::Result<()> {
+        const WINDOW: usize = 64 * 1024;
+        self.streak = if self.end == Some(at) { self.streak.saturating_add(1) } else { 1 };
+        self.end = at.checked_add(out.len() as u64);
+        if let Some(delta) = at.checked_sub(self.base)
+            && delta <= self.valid as u64
+            && out.len() <= self.valid - delta as usize
+        {
+            out.copy_from_slice(&self.bytes[delta as usize..][..out.len()]);
+            return Ok(());
+        }
+        self.valid = 0;
+        if self.streak >= 3 && out.len() <= WINDOW / 2 {
+            self.bytes.resize(WINDOW, 0);
+            if let Ok(n) = file.seek_read(&mut self.bytes, at)
+                && n >= out.len()
+            {
+                self.base = at;
+                self.valid = n;
+                out.copy_from_slice(&self.bytes[..out.len()]);
+                return Ok(());
+            }
+        }
+        read_all_at(file, out, at)
+    }
+}
+
 /// Per-thread reader handle and reusable scratch buffer for cache hits.
 struct Reader {
+    ahead: Ahead,
     open: Option<(PathBuf, std::fs::File)>,
     scratch: Vec<u8>,
 }
@@ -611,14 +651,16 @@ struct Reader {
 impl Reader {
     const fn new() -> Self {
         Self {
+            ahead: Ahead { end: None, base: 0, bytes: Vec::new(), valid: 0, streak: 0 },
             open: None,
             scratch: Vec::new(),
         }
     }
 
-    fn file_for(&mut self, path: &Path) -> Option<&std::fs::File> {
+    fn file_for(&mut self, path: &Path) -> Option<(&std::fs::File, &mut Ahead)> {
         let matches = self.open.as_ref().is_some_and(|(p, _)| p == path);
         if !matches {
+            self.ahead = Ahead::default();
             self.open = OpenOptions::new()
                 .read(true)
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
@@ -626,7 +668,7 @@ impl Reader {
                 .ok()
                 .map(|file| (path.to_path_buf(), file));
         }
-        self.open.as_ref().map(|(_, file)| file)
+        Some((&self.open.as_ref()?.1, &mut self.ahead))
     }
 
     fn return_scratch(&mut self, buf: Vec<u8>) {
@@ -728,14 +770,14 @@ impl Wanted<'_> {
         let (mut record, read) = READER.with(|cell| {
             let mut reader = cell.borrow_mut();
             let mut record = std::mem::take(&mut reader.scratch);
-            let Some(file) = reader.file_for(&store.data) else {
+            let Some((file, ahead)) = reader.file_for(&store.data) else {
                 reader.return_scratch(record);
                 return (Vec::new(), None);
             };
             if record.len() < need {
                 record.resize(need, 0);
             }
-            let ok = read_all_at(file, &mut record[..need], loc.offset).is_ok();
+            let ok = ahead.read(file, &mut record[..need], loc.offset).is_ok();
             (record, Some(ok))
         });
         let Some(read) = read else {
@@ -919,6 +961,26 @@ mod tests {
             path: file.path.clone(),
             bytes: Kept(payload),
         }
+    }
+
+    #[test]
+    fn sequential_window_handles_random_reads_short_tail_and_eof() {
+        let tmp = TempDir::new("ahead");
+        let path = tmp.0.join("ahead.bin");
+        let data: Vec<_> = (0..90000).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let file = std::fs::File::open(path).unwrap();
+        let mut ahead = Ahead::default();
+        for at in [0usize, 100, 200, 300, 81000, 81100, 81200, 89900, 450] {
+            let mut out = [0; 100];
+            ahead.read(&file, &mut out, at as u64).unwrap();
+            assert_eq!(out, data[at..at + 100]);
+            if at == 200 || at == 81200 {
+                assert!(ahead.valid > 100);
+            }
+        }
+        assert!(ahead.read(&file, &mut [0; 50], 89999).is_err());
+        assert!(ahead.bytes.len() <= 65536);
     }
 
     #[test]

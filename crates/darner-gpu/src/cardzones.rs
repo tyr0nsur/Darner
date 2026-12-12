@@ -1027,6 +1027,21 @@ pub(crate) fn report() {
         }
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    // Rank actual passes separately from gaps. Times on different queues
+    // can overlap, so never sum the two into a frame duration.
+    for (queue, tag) in ["graphics", "compute"].into_iter().enumerate() {
+        let mut rank = 0;
+        for (ms, stretches, peak, name) in &all {
+            if name.starts_with(BETWEEN) || name.ends_with(" (compute queue)") != (queue == 1) {
+                continue;
+            }
+            rank += 1;
+            tracing::info!("card times: {tag} queue #{rank}: {ms:.3} ms/frame, {stretches:.1} stretches/frame, peak {peak:.3} ms | {name}");
+            if rank == 8 {
+                break;
+            }
+        }
+    }
     let heaviest: Vec<String> =
         all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
