@@ -186,6 +186,8 @@ mod route;
 mod bench;
 pub use bench::flush_frame_csv_on_exit;
 mod screenshot;
+/// Asks for the next presented frame to be saved as a PNG (the title's screenshot call).
+pub use screenshot::request as request_screenshot;
 
 /// The build's name (the F1 menu's foot and the F3 panel name it).
 pub use host::build_name;

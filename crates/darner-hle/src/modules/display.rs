@@ -133,13 +133,52 @@ fn last_error() -> HRESULT {
     (0x8007_0000 | (code & 0xffff)) as i32
 }
 
-// shortcut: screenshots fail as if capture were unavailable. Taking one needs
-// a hook in the GPU side: the last presented frame read back as BGRA8 (size,
-// row pitch, bytes) on request, e.g. `darner_gpu::last_frame() ->
-// Option<Frame>`, copied from the back buffer after `PresentX`.
-extern "system" fn take_screenshot(_: This, _user: *const c_void, _result: *mut c_void) -> HRESULT {
-    tracing::debug!("screenshot: not taken");
-    NOT_SUPPORTED
+/// `XAppCaptureTakeScreenshotResult`: the shot's local id and its formats (`SDR = 1`).
+#[repr(C)]
+struct ShotResult {
+    local_id: [c_char; 250],
+    formats: u16,
+}
+
+/// The folder screenshots go to: `screenshots` in the Darner folder.
+fn shot_folder() -> Option<std::path::PathBuf> {
+    darner_core::folders::home().map(|home| home.join("screenshots"))
+}
+
+/// A file name for a shot taken now: `darner-<unix seconds>-<n>.png`, `n` counting this run's shots.
+fn shot_name(seconds: u64, n: u32) -> String {
+    format!("darner-{seconds}-{n}.png")
+}
+
+/// The title's screenshot (its photo studio's save): the next frame the host presents is saved as
+/// a PNG in [`shot_folder`] (`darner_gpu::request_screenshot`), and the call succeeds with the
+/// file's name as the shot's local id. The title asks nothing more of the shot through this
+/// interface (no stream of its bytes).
+/// shortcut: the frame after the call, as `darner_gpu`'s screenshot notes, and an SDR PNG only.
+extern "system" fn take_screenshot(_: This, _user: *const c_void, result: *mut c_void) -> HRESULT {
+    static TAKEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let Some(folder) = shot_folder() else {
+        tracing::warn!("screenshot: not taken, no Darner folder");
+        return NOT_SUPPORTED;
+    };
+    if let Err(e) = std::fs::create_dir_all(&folder) {
+        tracing::warn!(folder = %folder.display(), error = %e, "screenshot: not taken, its folder could not be made");
+        return NOT_SUPPORTED;
+    }
+    let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let name = shot_name(seconds, TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let path = folder.join(&name);
+    tracing::info!(path = %path.display(), "screenshot: the next frame is saved");
+    darner_gpu::request_screenshot(path);
+    if !result.is_null() {
+        let mut out = ShotResult { local_id: [0; 250], formats: 1 };
+        for (to, from) in out.local_id.iter_mut().zip(name.bytes().take(249)) {
+            *to = from as c_char;
+        }
+        // SAFETY: the title's result, an `XAppCaptureTakeScreenshotResult` by the API's contract.
+        unsafe { result.cast::<ShotResult>().write_unaligned(out) };
+    }
+    0
 }
 
 static HDR_VTABLE: Methods<5> = Methods([
@@ -167,3 +206,16 @@ static CAPTURE_VTABLE: Methods<6> = Methods([
     missing::<4> as *const (),    // 0x20 diagnostic clip
     take_screenshot as *const (), // 0x28
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_shot_result_matches_the_api_layout() {
+        // `char localId[250]` then a `uint16_t` format flag at 250.
+        assert_eq!(std::mem::size_of::<ShotResult>(), 252);
+        assert_eq!(std::mem::offset_of!(ShotResult, formats), 250);
+        assert_eq!(shot_name(1_765_555_200, 3), "darner-1765555200-3.png");
+    }
+}
