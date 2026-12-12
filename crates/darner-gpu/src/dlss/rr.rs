@@ -760,15 +760,13 @@ pub(crate) fn reflection_opaque_inv_rate() -> f32 {
     4.0 / reflection_block_count() as f32
 }
 
-/// Per-layer fixed-rate sub-sampling counts (`USER_REFLECTION_FRAME` dword 1):
-/// - bits `0..=2`: opaque (`layer == 0`, including bit-27 smooth/clearcoat) count (`1..=4`)
-/// - bits `4..=6`: glass (`layer == 1`) count (`1` on `low`, `4` on `medium`/`high`/`ultra` because
-///   DLSS RR preserves isolated 0.50/0.75 black holes on smooth glass while cleanly reconstructing 0.25)
-/// - bits `8..=10`: water (`layer == 2`) count (`1..=4`)
+/// Per-layer fixed-rate sub-sampling counts for `03e3e26783a5799b` and `1069ceb574bc92ca`
+/// (`USER_REFLECTION_FRAME` dword 1): bits 0..3 hold the opaque (`layer == 0`) non-mirror count
+/// per 2x2 block (`1..=4`; mirror/clearcoat pixels with bit 27 stay at 1.00 spp), and bits 4..7
+/// hold the glass (`layer == 1`) count (always `4` = 1.00 spp because near-zero-roughness glass
+/// is not spatially blurred by DLSS RR); 0 falls back to the title's budget (water, `layer == 2`).
 pub(crate) fn reflection_keep_mask() -> u32 {
-    let c = reflection_block_count();
-    let glass = if c == 1 { 1 } else { 4 };
-    c | (glass << 4) | (c << 8)
+    reflection_block_count() | (4 << 4)
 }
 
 /// Records the camera constants observed in the velocity pass or reflection prepass.
@@ -1326,19 +1324,19 @@ mod tests {
     #[test]
     fn reflection_keep_mask_matches_quality_tier() {
         set_reflection_quality(0);
-        assert_eq!(reflection_keep_mask(), 0x111);
+        assert_eq!(reflection_keep_mask(), 0x41);
         assert_eq!(reflection_opaque_inv_rate(), 4.0);
         set_reflection_quality(1);
-        assert_eq!(reflection_keep_mask(), 0x242);
+        assert_eq!(reflection_keep_mask(), 0x42);
         assert_eq!(reflection_opaque_inv_rate(), 2.0);
         set_reflection_quality(2);
-        assert_eq!(reflection_keep_mask(), 0x343);
+        assert_eq!(reflection_keep_mask(), 0x43);
         assert!((reflection_opaque_inv_rate() - 4.0 / 3.0).abs() < 1e-6);
         set_reflection_quality(3);
-        assert_eq!(reflection_keep_mask(), 0x444);
+        assert_eq!(reflection_keep_mask(), 0x44);
         assert_eq!(reflection_opaque_inv_rate(), 1.0);
         set_reflection_quality(99);
-        assert_eq!(reflection_keep_mask(), 0x444);
+        assert_eq!(reflection_keep_mask(), 0x44);
         assert_eq!(reflection_opaque_inv_rate(), 1.0);
         set_reflection_quality(1);
     }

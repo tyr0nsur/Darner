@@ -147,7 +147,7 @@ pub(crate) const RAY_BUDGET_CULL: [u8; 16] = [
 ];
 
 /// `USER_REFLECTION_FRAME` dword holding per-layer 2x2 sub-sampling counts (`1..=4`, 0 = stock):
-/// bits 0..=2 opaque (`layer == 0`), bits 4..=6 glass (`layer == 1`), bits 8..=10 water (`layer == 2`).
+/// bits 0..3 opaque (`layer == 0`), bits 4..7 glass (`layer == 1`).
 pub const REFLECTION_KEEP_MASK: u32 = 1;
 
 /// Where the opaque ray pre-pass and its screen-space variant form the sample-table texel and read
