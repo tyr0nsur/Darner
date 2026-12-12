@@ -489,7 +489,16 @@ pub(crate) fn frame() {
                 super::take_away(super::Place::Notice);
                 b.notice_done = true;
             }
-            Some(_) => {}
+            // Frame generation starts after the first frame (Streamline's at the first present
+            // it is on for): the notice follows its state while it is shown.
+            Some((shown, since)) => {
+                let lines = notice_lines();
+                if !lines.is_empty() && lines != *shown {
+                    let painted_lines = lines.clone();
+                    super::put_content(super::Place::Notice, super::Content::Painted(painted(move |h| paint_notice(&painted_lines, h))));
+                    b.notice = Some((lines, *since));
+                }
+            }
         }
     }
     // Windows almost out of commit: said once a run, after the start's notice.
