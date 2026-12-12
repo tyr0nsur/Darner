@@ -120,6 +120,7 @@ struct LowerSettings {
     resolve_store: Option<(usize, reflection_color::Resolve)>,
     sample_cycle: Option<super::SampleCycle>,
     ray_numbers: Option<super::RayPass>,
+    reflection_dither: bool,
 }
 
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
@@ -139,6 +140,7 @@ pub(super) fn lower_container(parts: &Parts, digest: [u8; 16]) -> Result<Lowered
         resolve_store: reflection_color::table(parts, digest),
         sample_cycle: super::sample_cycle(digest).filter(|_| parts.native.stage == HwStage::Cs),
         ray_numbers: super::ray_numbers(digest).filter(|_| parts.native.stage == HwStage::Cs),
+        reflection_dither: super::reflection_dither(digest) && parts.native.stage == HwStage::Cs,
     };
     match lower_with_settings(parts, settings) {
         Err(_) if settings.resolve_store.is_some() => {
@@ -163,6 +165,7 @@ fn lower_with_settings(parts: &Parts, settings: LowerSettings) -> Result<Lowered
         lower.resolve_store = settings.resolve_store;
         lower.sample_cycle = settings.sample_cycle;
         lower.ray_numbers = settings.ray_numbers;
+        lower.reflection_dither = settings.reflection_dither;
         match lower.run() {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
@@ -672,6 +675,7 @@ struct Lower<'a> {
     resolve_store: Option<(usize, reflection_color::Resolve)>,
     sample_cycle: Option<super::SampleCycle>,
     ray_numbers: Option<super::RayPass>,
+    reflection_dither: bool,
     /// The console lane (0..63) of this thread, made in the entry block.
     clane: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
@@ -3237,6 +3241,7 @@ impl<'a> Lower<'a> {
             resolve_store: None,
             sample_cycle: None,
             ray_numbers: None,
+            reflection_dither: false,
             gone_slot,
             gone_own: None,
             span: None,
@@ -8443,27 +8448,7 @@ impl<'a> Lower<'a> {
             "s_lshl_b32" | "s_lshr_b32" | "s_ashr_i32" => {
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
                 let k31 = self.s.m.i32(31);
-                let mut b = self.s.m.bin(c, Bin::And, b, k31);
-                // On full-grid RR tiers (bit 3 of REFLECTION_KEEP_MASK, clear of layer 0..2 keep
-                // bits), the title's half-grid 4-frame subpixel cycle is absent, so drop the
-                // >>2 / >>3 frame-counter shift in `03e3e26783a5799b` to >>0 / >>1 so the sparse
-                // pattern rotates every frame.
-                if self.ray_budget_mask
-                    && name == "s_lshr_b32"
-                    && matches!(inst.machine.offset, 0x09b4 | 0x09b8)
-                {
-                    let keep_mask = self.host_word(
-                        RootType::Other(super::USER_REFLECTION_FRAME),
-                        0,
-                        super::REFLECTION_KEEP_MASK,
-                    );
-                    let m = &mut self.s.m;
-                    let eight = m.i32(8);
-                    let two = m.i32(2);
-                    let full_bit = m.bin(c, Bin::And, keep_mask, eight);
-                    let sub = m.bin(c, Bin::LShr, full_bit, two);
-                    b = m.bin(c, Bin::Sub, b, sub);
-                }
+                let b = self.s.m.bin(c, Bin::And, b, k31);
                 let op = match name {
                     "s_lshl_b32" => Bin::Shl,
                     "s_lshr_b32" => Bin::LShr,
@@ -13001,29 +12986,134 @@ impl<'a> Lower<'a> {
             }
             _ => return Err(inst.name()),
         };
-        // With DARNER_RR=1, force-keep layers selected by the live reflection_quality bitmask
-        // (bit 0 opaque, bit 1 glass); cleared bits let the title's adaptive ray budget run.
+        // With DARNER_RR=1, replace the title's irregular adaptive ray budget on opaque (layer 0)
+        // and glass (layer 1) with isotropic 2x2 block-stratified sub-sampling (uniform S_4
+        // permutation per 2x2 block, refreshed every 4-frame cycle) driven by
+        // `REFLECTION_KEEP_MASK` (bits 0..3 opaque count 1..=4, bits 4..7 glass count 1..=4; 0
+        // leaves the title's budget intact, including for water on layer 2).
         let r = if self.ray_budget_mask
             && inst.machine.offset == 0x0a4c
             && inst.name() == "v_cmpx_ne_u32"
         {
-            let layer = self.x.p.blocks.iter().flat_map(|b| &b.insts)
-                .find(|i| i.machine.offset == 0x0038)
-                .and_then(|i| i.read(Reg::S(6)))
-                .ok_or("reflection layer")?;
-            let layer = self.i32_of(layer)?;
+            let native = |at: usize| {
+                self.x.p.blocks.iter().flat_map(|b| &b.insts).find(|i| i.machine.offset == at)
+            };
+            let layer = native(0x0038).and_then(|i| i.read(Reg::S(6))).ok_or("reflection layer")?;
+            let px = native(0x019c).and_then(|i| i.read(Reg::V(2))).ok_or("reflection pixel X")?;
+            let py = native(0x01a0).and_then(|i| i.read(Reg::V(3))).ok_or("reflection pixel Y")?;
+            let ray_word = native(0x0484).and_then(|i| i.read(Reg::V(4))).ok_or("reflection ray word")?;
+            let (layer, px, py, ray_word) = (
+                self.i32_of(layer)?,
+                self.i32_of(px)?,
+                self.i32_of(py)?,
+                self.i32_of(ray_word)?,
+            );
+            let frame = self.host_word(RootType::Other(super::USER_REFLECTION_FRAME), 0, 0);
             let keep_mask = self.host_word(
                 RootType::Other(super::USER_REFLECTION_FRAME),
                 0,
                 super::REFLECTION_KEEP_MASK,
             );
             let m = &mut self.s.m;
-            let one = m.i32(1);
             let zero = m.i32(0);
-            let bit = m.bin(c, Bin::Shl, one, layer);
-            let masked = m.bin(c, Bin::And, keep_mask, bit);
-            let forced = m.cmp(c, pred::NE, masked, zero);
-            m.bin(c, Bin::Or, r, forced)
+            let one = m.i32(1);
+            let two = m.i32(2);
+            let three = m.i32(3);
+            let four = m.i32(4);
+            let six = m.i32(6);
+            let seven = m.i32(7);
+            let fifteen = m.i32(15);
+            let sixteen = m.i32(16);
+            let mirror_bit = m.i32(0x0800_0000);
+            let is_opaque = m.cmp(c, pred::EQ, layer, zero);
+            let is_glass = m.cmp(c, pred::EQ, layer, one);
+            let opaque_count = m.bin(c, Bin::And, keep_mask, seven);
+            let glass_shifted = m.bin(c, Bin::LShr, keep_mask, four);
+            let glass_count = m.bin(c, Bin::And, glass_shifted, seven);
+            let count = m.select(c, is_glass, glass_count, zero);
+            let count = m.select(c, is_opaque, opaque_count, count);
+            let override_active = m.cmp(c, pred::NE, count, zero);
+            // Mirror / smooth-clearcoat opaque pixels (bit 27 set by the prepass when roughness^2
+            // is below the mirror threshold) are kept at 1.00 spp so DLSS RR's unblurred mirror
+            // branch never sees sparse holes (matching energy.rs's rate_scale == 1.0 on bit 27).
+            let mirror_masked = m.bin(c, Bin::And, ray_word, mirror_bit);
+            let is_mirror = m.cmp(c, pred::NE, mirror_masked, zero);
+            let keep_mirror = m.bin(c, Bin::And, is_opaque, is_mirror);
+            // Isotropic 2x2 block-stratified sub-sampling: draw a uniform permutation in S_4
+            // (all 24 orderings of the 2x2 pixels, equally split across horizontal, vertical, and
+            // diagonal pairings so 0.50 spp has no checkerboard bias), refreshed every 4-frame
+            // cycle (frame >> 2). Every 2x2 block traces exact `count` pixels per frame (0% 3x3
+            // hit-distance misses) and every pixel is traced exact `count` times per 4 frames.
+            let bx = m.bin(c, Bin::LShr, px, one);
+            let by = m.bin(c, Bin::LShr, py, one);
+            let cycle = m.bin(c, Bin::LShr, frame, two);
+            let bx_hi = m.bin(c, Bin::Shl, bx, sixteen);
+            let coord = m.bin(c, Bin::Or, bx_hi, by);
+            let k_golden = m.i32(0x9e37_79b9);
+            let k_tag = m.i32(0x424c_4b53);
+            let k_mul1 = m.i32(0x21f0_aaad);
+            let k_mul2 = m.i32(0xf35a_2d97);
+            let mask16 = m.i32(0xffff);
+            let seventeen = m.i32(17);
+            let eighteen = m.i32(18);
+            let mut rng = m.bin(c, Bin::Xor, coord, k_golden);
+            for mix in [cycle, k_tag] {
+                let l6 = m.bin(c, Bin::Shl, rng, six);
+                let r2 = m.bin(c, Bin::LShr, rng, two);
+                let sum = m.bin(c, Bin::Add, mix, l6);
+                let sum = m.bin(c, Bin::Add, sum, r2);
+                rng = m.bin(c, Bin::Xor, rng, sum);
+            }
+            let s1 = m.bin(c, Bin::LShr, rng, sixteen);
+            rng = m.bin(c, Bin::Xor, rng, s1);
+            rng = m.bin(c, Bin::Mul, rng, k_mul1);
+            let s2 = m.bin(c, Bin::LShr, rng, fifteen);
+            rng = m.bin(c, Bin::Xor, rng, s2);
+            rng = m.bin(c, Bin::Mul, rng, k_mul2);
+            let s3 = m.bin(c, Bin::LShr, rng, fifteen);
+            let h = m.bin(c, Bin::Xor, rng, s3);
+            let h_lo = m.bin(c, Bin::And, h, mask16);
+            let h_x3 = m.bin(c, Bin::Mul, h_lo, three);
+            let pairing = m.bin(c, Bin::LShr, h_x3, sixteen);
+            let p_is_0 = m.cmp(c, pred::EQ, pairing, zero);
+            let p_is_1 = m.cmp(c, pred::EQ, pairing, one);
+            let lx = m.bin(c, Bin::And, px, one);
+            let ly = m.bin(c, Bin::And, py, one);
+            let diag = m.bin(c, Bin::Xor, lx, ly);
+            let hi_raw = m.select(c, p_is_1, lx, diag);
+            let hi_raw = m.select(c, p_is_0, ly, hi_raw);
+            let lo_raw = m.select(c, p_is_0, lx, ly);
+            let b16 = m.bin(c, Bin::LShr, h, sixteen);
+            let b16 = m.bin(c, Bin::And, b16, one);
+            let hi = m.bin(c, Bin::Xor, hi_raw, b16);
+            let hi_is_0 = m.cmp(c, pred::EQ, hi, zero);
+            let b17 = m.bin(c, Bin::LShr, h, seventeen);
+            let b18 = m.bin(c, Bin::LShr, h, eighteen);
+            let flip_lo = m.select(c, hi_is_0, b17, b18);
+            let flip_lo = m.bin(c, Bin::And, flip_lo, one);
+            let lo = m.bin(c, Bin::Xor, lo_raw, flip_lo);
+            let hi_shl = m.bin(c, Bin::Shl, hi, one);
+            let quarter = m.bin(c, Bin::Or, hi_shl, lo);
+            let f_step = m.bin(c, Bin::Mul, frame, count);
+            let slot_raw = m.bin(c, Bin::Sub, quarter, f_step);
+            let slot = m.bin(c, Bin::And, slot_raw, three);
+            let subsampled = m.cmp(c, pred::IULT, slot, count);
+            let traced = m.bin(c, Bin::Or, subsampled, keep_mirror);
+            m.select(c, override_active, traced, r)
+        } else {
+            r
+        };
+        // The material mask pass sets stencil bit 2 (no ray) where its roughness and view
+        // term is above an interleaved gradient noise. With the title's reflection denoiser
+        // disabled under DARNER_RR=1, those dithered holes are not filled by any pass and create
+        // grainy steep-angle floor reflections, so keep bit 2 only where the term reaches 1.
+        let r = if self.reflection_dither
+            && super::REFLECTION_DITHER_TESTS.contains(&inst.machine.offset)
+            && inst.name() == "v_cmp_gt_f32"
+        {
+            let term = self.fsrc(inst, 0)?;
+            let one = self.s.m.f32(1.0f32.to_bits());
+            self.s.m.cmp(self.cur, pred::OGE, term, one)
         } else {
             r
         };

@@ -162,19 +162,30 @@ pub(super) fn take(host: &HostList, frame: u64, depth: usize, jitter: [f32; 2], 
     let clock = CLOCK.get()?.as_ref()?;
     let depth = resource::host_copy_made(depth as crate::object::This)?;
     let routes = ROUTES.lock().unwrap_or_else(|e| e.into_inner());
-    let mut matching = routes.iter().filter(|route| route.depth_serial == depth.serial && route.render == render);
-    let route = matching.next()?;
-    if matching.next().is_some() {
-        tracing::debug!(frame, depth = depth.serial, ?render, "Ray Reconstruction: several reflection tile bindings match the depth");
-        return None;
-    }
-    let view = route.views.iter().rev().find(|(seen, view)| {
-        (frame.saturating_sub(super::FRESH_FRAMES)..=frame.saturating_add(2)).contains(seen)
-            && (0..2).all(|axis| {
-                let pixels = view.jitter[axis] * render[axis] as f32 * [-0.5, 0.5][axis];
-                (pixels - jitter[axis]).abs() < 0.015
+    let jitter_matches = |view: &super::View| {
+        (0..2).all(|axis| {
+            let pixels = view.jitter[axis] * render[axis] as f32 * [-0.5, 0.5][axis];
+            (pixels - jitter[axis]).abs() < 0.015
+        })
+    };
+    let view_for = |route: &Route| {
+        route
+            .views
+            .iter()
+            .rev()
+            .find(|(seen, view)| {
+                (frame.saturating_sub(super::FRESH_FRAMES)..=frame.saturating_add(4)).contains(seen)
+                    && jitter_matches(view)
             })
-    }).map(|(_, view)| *view);
+            .map(|(_, view)| *view)
+    };
+    // When a rebind briefly leaves both an old and new route matching the same depth and render
+    // size, prefer the one whose jitter matches this frame, then the most recently recorded one.
+    let route = routes
+        .iter()
+        .filter(|route| route.depth_serial == depth.serial && route.render == render)
+        .max_by_key(|route| (view_for(route).is_some(), route.views.back().map_or(0, |(seen, _)| *seen)))?;
+    let view = view_for(route);
     let [Some(distance), Some(owners)] = route.resources.map(resource::held_texture) else { return None };
     let [Some(distance_copy), Some(owners_copy)] = [distance.get(), owners.get()].map(resource::host_copy_made) else { return None };
     if route.serials != [distance_copy.serial, owners_copy.serial] {

@@ -31,6 +31,9 @@ pub const NVIDIA_FILES: [&str; 8] = [
 pub const DLSS_MODEL: &str = "nvngx_dlss.dll";
 /// DLSS frame generation's model.
 pub const DLSSG_MODEL: &str = "nvngx_dlssg.dll";
+/// DLSS Ray Reconstruction's model: without it in the model folder NGX takes the driver's
+/// own copy, often an older one.
+pub const DLSSD_MODEL: &str = "nvngx_dlssd.dll";
 
 /// What `get-amd-fsr.ps1` fetches: AMD's loader and the two effect libraries it loads from its
 /// own folder.

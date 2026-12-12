@@ -7461,7 +7461,13 @@ impl State {
         let exempt = based
             .and(p.stages.first())
             .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
-        let parts = based
+        // A program whose record's bound nothing read is executed in parts
+        // too: at a render size of 2560x1440 (DLAA) some record passes what
+        // the host runs in one dimension and its tiles stay black (issue
+        // 666). If its record cannot be clamped it runs as the title made it.
+        let unread = matches!(exempt, Some(crate::indirect::Bound::Unread));
+        let exempt = exempt.filter(|_| !unread);
+        let mut parts = based
             .filter(|_| exempt.is_none())
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
         let (bounded, at) = {
@@ -7481,11 +7487,16 @@ impl State {
             // apply to it. Records executed in parts are clamped: a clamp
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
+            let tried = parts.is_some();
+            let split = if tried { crate::indirect::bound_split(list, (&args.buffer, offset)) } else { None };
+            if split.is_none() && unread {
+                parts = None;
+            }
             let unclamped = parts.is_none();
-            let bounded = if parts.is_some() {
-                crate::indirect::bound_split(list, (&args.buffer, offset))
-            } else {
-                Some((args.buffer.clone(), offset))
+            let bounded = match split {
+                Some(split) => Some(split),
+                None if unclamped => Some((args.buffer.clone(), offset)),
+                None => None,
             };
             let Some((bounded, at)) = bounded else {
                 why("not bounded (no clamp, or arguments not 4-byte aligned)");
@@ -7503,7 +7514,7 @@ impl State {
             #[cfg(not(feature = "diagnostics"))]
             let checked = false;
             // (A clamp or a check bound its own compute pipeline and root.)
-            if !unclamped || checked {
+            if tried || checked {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
             }

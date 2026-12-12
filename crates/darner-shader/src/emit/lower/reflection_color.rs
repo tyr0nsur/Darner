@@ -1,5 +1,5 @@
 use super::*;
-use crate::emit::USER_REFLECTION_RESOLVE;
+use crate::emit::{REFLECTION_KEEP_MASK, USER_REFLECTION_FRAME, USER_REFLECTION_RESOLVE};
 
 const OPAQUE_RESOLVE: [u8; 16] = [
     0xcd, 0x20, 0x65, 0xfd, 0xd2, 0x92, 0x7b, 0x7a, 0x24, 0x73, 0xaa, 0x25, 0xd6, 0x88, 0xcf, 0x14,
@@ -24,19 +24,23 @@ pub(super) struct Resolve {
     owner: Option<u32>,
     /// The ray word bits of a texel that keeps the resolve's own result.
     filled: u32,
+    /// Bit shift inside `REFLECTION_KEEP_MASK` for this resolve's 2x2 sub-sampling count (`1..=4`),
+    /// when bit-29 culled pixels should store raw zero and traced pixels should scale by `4 / count`.
+    sparse_shift: Option<u32>,
     extent: u32,
 }
 
-const OPAQUE: Resolve = Resolve { input: 48, outputs: [120, 136], owner: None, filled: 0, extent: 0 };
+const OPAQUE: Resolve = Resolve { input: 48, outputs: [120, 136], owner: None, filled: 0, sparse_shift: None, extent: 0 };
 /// The water resolve fills each pixel from the ray-grid texel at table dword 72. It takes the
 /// ray word's bits 24 and 25 as the pixel of a 2x2 block that traced, which the water prepass
 /// leaves 0 on the full grid, so three of four pixels take a random texel within 1.5 texels
 /// instead of their own. With `DARNER_RR=1` each pixel with a ray stores that ray's sample.
 /// A texel with bit 29 keeps the resolve's fill (water reflection temporal resolve 0x02b8..0x02f4).
-const WATER: Resolve = Resolve { input: 72, outputs: [80, 88], owner: Some(40), filled: 1 << 29, extent: crate::emit::WATER_RESOLVE_EXTENT };
-/// The alpha resolve (glass) has the water resolve's table layout. A texel with bit 29 holds a
-/// copy of a traced neighbour's sample at dword 72, which the store takes too (`filled: 0`).
-const ALPHA: Resolve = Resolve { input: 72, outputs: [80, 88], owner: Some(40), filled: 0, extent: crate::emit::WATER_RESOLVE_EXTENT };
+const WATER: Resolve = Resolve { input: 72, outputs: [80, 88], owner: Some(40), filled: 1 << 29, sparse_shift: None, extent: crate::emit::WATER_RESOLVE_EXTENT };
+/// The alpha resolve (glass) has the water resolve's table layout. With fixed-rate sub-sampling
+/// (`sparse_shift: Some(4)`), bit-29 culled pixels store raw zero instead of a neighbour copy and
+/// traced pixels are scaled by `4 / count` so mean glass reflection energy stays unbiased.
+const ALPHA: Resolve = Resolve { input: 72, outputs: [80, 88], owner: Some(40), filled: 0, sparse_shift: Some(4), extent: crate::emit::WATER_RESOLVE_EXTENT };
 
 pub fn raw_reflection_for(container: &[u8]) -> bool {
     container.starts_with(b"DXBC")
@@ -112,7 +116,10 @@ impl Lower<'_> {
         let Val::I32(base) = self.user(table, 0) else { return Err("the reflection color table") };
         let iu = self.s.m.undef(self.s.t.i32);
         let zero = self.s.m.i32(0);
-        let replace = match resolve.owner {
+        let keep_mask = resolve
+            .sparse_shift
+            .map(|_| self.host_word(RootType::Other(USER_REFLECTION_FRAME), 0, REFLECTION_KEEP_MASK));
+        let (replace, owner_word) = match resolve.owner {
             Some(slot) => {
                 let i32t = self.s.t.i32;
                 let offset = self.s.m.i32(4 * slot);
@@ -129,9 +136,9 @@ impl Lower<'_> {
                 let flag = m.bin(c, Bin::And, word, filled);
                 let own = m.cmp(c, pred::EQ, flag, zero);
                 let own = m.bin(c, Bin::And, traced, own);
-                m.bin(c, Bin::And, replace, own)
+                (m.bin(c, Bin::And, replace, own), Some(word))
             }
-            None => replace,
+            None => (replace, None),
         };
         let active = guard.map_or(replace, |guard| self.s.m.bin(c, Bin::And, guard, replace));
         let at = self.begin_guarded(Some(active));
@@ -143,7 +150,38 @@ impl Lower<'_> {
         let source = self.s.heap_handle(c, index, false, false, (2, 0x409));
         let color = self.s.op(c, "textureLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 66,
             &[source, zero, cs[0], cs[1], iu, iu, iu, iu]);
-        let channels = [0, 1, 2].map(|i| self.s.m.extract(c, color, i));
+        let mut channels = [0, 1, 2].map(|i| self.s.m.extract(c, color, i));
+        if let (Some(shift), Some(mask), Some(word)) = (resolve.sparse_shift, keep_mask, owner_word) {
+            let m = &mut self.s.m;
+            let shift_v = m.i32(shift);
+            let seven = m.i32(7);
+            let one_i = m.i32(1);
+            let two_i = m.i32(2);
+            let three_i = m.i32(3);
+            let four_i = m.i32(4);
+            let bit29 = m.i32(0x2000_0000);
+            let shifted = m.bin(c, Bin::LShr, mask, shift_v);
+            let count = m.bin(c, Bin::And, shifted, seven);
+            let has_count = m.cmp(c, pred::NE, count, zero);
+            let sub_four = m.cmp(c, pred::IULT, count, four_i);
+            let is_sparse = m.bin(c, Bin::And, has_count, sub_four);
+            let is_one = m.cmp(c, pred::EQ, count, one_i);
+            let is_two = m.cmp(c, pred::EQ, count, two_i);
+            let is_three = m.cmp(c, pred::EQ, count, three_i);
+            let one_f = m.f32(1.0f32.to_bits());
+            let zero_f = m.f32(0.0f32.to_bits());
+            let s_three = m.f32((4.0f32 / 3.0f32).to_bits());
+            let s_two = m.f32(2.0f32.to_bits());
+            let s_one = m.f32(4.0f32.to_bits());
+            let traced_scale = m.select(c, is_three, s_three, one_f);
+            let traced_scale = m.select(c, is_two, s_two, traced_scale);
+            let traced_scale = m.select(c, is_one, s_one, traced_scale);
+            let culled_bit = m.bin(c, Bin::And, word, bit29);
+            let is_culled = m.cmp(c, pred::NE, culled_bit, zero);
+            let zero_out = m.bin(c, Bin::And, is_sparse, is_culled);
+            let scale = m.select(c, zero_out, zero_f, traced_scale);
+            channels = channels.map(|ch| m.bin(c, Bin::Mul, ch, scale));
+        }
         let word = self.reflection_rgb9e5(channels);
         let output = self.handle(site, src, false, (0x1002, 0x405))?;
         let all_channels = self.s.m.i8(15);

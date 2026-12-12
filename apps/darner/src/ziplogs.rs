@@ -602,12 +602,15 @@ fn add_pipeline_notes(entries: &mut Vec<(String, Vec<u8>)>, dirs: &[PathBuf]) {
 /// be made), each once.
 fn log_dirs(home: Option<&Path>, root: &Path, bin_dir: &Path) -> Vec<(PathBuf, &'static str)> {
     let mut dirs: Vec<(PathBuf, &'static str)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let candidates = home
         .map(|h| (h.join("logs"), "logs"))
         .into_iter()
         .chain([(root.join("logs"), "logs-beside-darner"), (bin_dir.join("logs"), "bin/logs")]);
     for (dir, prefix) in candidates {
-        if !dirs.iter().any(|(d, _)| d == &dir) {
+        // Resolve aliases without changing which path or ZIP prefix wins.
+        let key = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if seen.insert(key) {
             // (the package's own folder keeps its old name when home's is another)
             let prefix = if prefix == "logs-beside-darner" && home.is_none() { "logs" } else { prefix };
             dirs.push((dir, prefix));
@@ -1118,6 +1121,24 @@ mod place_tests {
 #[cfg(test)]
 mod contents_tests {
     use super::{PIPELINE_NOTES, add_logs, add_pipeline_notes, pipeline_dirs};
+
+    #[test]
+    fn aliased_log_dirs_only_add_each_log_once() {
+        let root = scratch("log-alias");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(bin.join("logs")).unwrap();
+        std::fs::create_dir_all(root.join("logs")).unwrap();
+        std::fs::write(root.join("logs/play.log"), "synthetic play log").unwrap();
+
+        let mut entries = Vec::new();
+        add_logs(&mut entries, Some(&bin.join("..")), &root, &bin);
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(
+            entries,
+            [("logs/play.log".to_owned(), b"synthetic play log".to_vec())]
+        );
+    }
     use std::path::{Path, PathBuf};
 
     fn scratch(name: &str) -> PathBuf {

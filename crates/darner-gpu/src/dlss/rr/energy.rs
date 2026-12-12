@@ -38,7 +38,7 @@ const RUN: u32 = 7;
 const RUNS: u32 = 256;
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=8, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0))"
+#define RS "RootConstants(num32BitConstants=9, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0))"
 cbuffer Set : register(b0) {
     uint flags;
     float cpu_in_scale;
@@ -48,6 +48,7 @@ cbuffer Set : register(b0) {
     float cpu_spatial_taps;
     uint win_radius;
     float max_rough_diff;
+    float inv_rate;
 };
 Texture2D<float4> samples : register(t0);
 Texture2D<uint> rays : register(t1);
@@ -62,7 +63,7 @@ static const float3 LUMA = float3(0.2125, 0.7154, 0.0721);
 groupshared float2 tile_yr[32][32];
 groupshared uint tile_n[32][32];
 groupshared float w2_tile[24][24];
-groupshared float w1m_tile[24][24];
+groupshared float w1m_tile[16][16];
 
 uint hash_u32(uint x) {
     x ^= x >> 16;
@@ -199,96 +200,43 @@ void weight_norm(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dt
         }
         float a = sum_wy / sum_w1;
         w2_tile[wy][wx] = 1.0 / (1.0 + s2 * a);
-        w1m_tile[wy][wx] = sum_w1 / float(cnt);
+        if (wx >= 4u && wx < 20u && wy >= 4u && wy < 20u) {
+            w1m_tile[wy - 4u][wx - 4u] = sum_w1 / float(cnt);
+        }
     }
     GroupMemoryBarrierWithGroupSync();
 
     // Step 3: average w2 over the matching window and scale this pixel's own sample.
-    // A budget-culled opaque pixel (bit 29) has no current-frame trace of its own, so it borrows
-    // a current-frame traced neighbour on the same surface and applies that neighbour's weight.
-    if (!valid_params || dtid.x >= width || dtid.y >= height)
+    // Under fixed-rate sparse sub-sampling, untraced pixels (bit 29) write raw zero with no
+    // neighbour copying, and traced pixels scale by `inv_rate = 4 / count` for unbiased energy.
+    if (dtid.x >= width || dtid.y >= height)
         return;
     uint lx = gtid.x + 8u;
     uint ly = gtid.y + 8u;
     uint wx = gtid.x + 4u;
     uint wy = gtid.y + 4u;
+    uint word0 = rays[half_rays ? (dtid.xy >> 1) : dtid.xy];
     float2 yr0 = tile_yr[ly][lx];
-    int2 sample_off = int2(0, 0);
-    float r0 = yr0.y;
-    float3 n0;
     if (yr0.y < 0.0) {
-        uint word0 = rays[half_rays ? (dtid.xy >> 1) : dtid.xy];
-        if (word0 == 0xffffffffu || (word0 & 0x20000000u) == 0u)
-            return;
-        float4 mat0 = material[dtid.xy];
-        uint3 b0 = uint3(saturate(mat0.rgb) * 255.0 + 0.5);
-        r0 = mat0.a;
-        n0 = decode_normal(b0.r | (b0.g << 8) | (b0.b << 16));
-        uint frame_seed = flags >> 8;
-        uint h = hash_u32(dtid.x * 1973u ^ dtid.y * 9277u ^ frame_seed * 26699u);
-        static const int2 ring1[8] = {
-            int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1),
-            int2(-1, -1), int2(1, -1), int2(-1, 1), int2(1, 1)
-        };
-        static const int2 ring2[16] = {
-            int2(-2, 0), int2(2, 0), int2(0, -2), int2(0, 2),
-            int2(-2, -1), int2(2, -1), int2(-2, 1), int2(2, 1),
-            int2(-1, -2), int2(1, -2), int2(-1, 2), int2(1, 2),
-            int2(-2, -2), int2(2, -2), int2(-2, 2), int2(2, 2)
-        };
-        bool found = false;
-        for (uint i = 0u; i < 8u && !found; ++i) {
-            int2 d = ring1[(h + i) & 7u];
-            uint nx = uint(int(lx) + d.x);
-            uint ny = uint(int(ly) + d.y);
-            float2 yrn = tile_yr[ny][nx];
-            if (yrn.y >= 0.0 && abs(yrn.y - r0) <= max_rough_diff && dot(decode_normal(tile_n[ny][nx]), n0) >= 0.9) {
-                sample_off = d;
-                found = true;
-            }
-        }
-        for (uint i = 0u; i < 16u && !found; ++i) {
-            int2 d = ring2[((h >> 3) + i) & 15u];
-            uint nx = uint(int(lx) + d.x);
-            uint ny = uint(int(ly) + d.y);
-            float2 yrn = tile_yr[ny][nx];
-            if (yrn.y >= 0.0 && abs(yrn.y - r0) <= max_rough_diff && dot(decode_normal(tile_n[ny][nx]), n0) >= 0.9) {
-                sample_off = d;
-                found = true;
-            }
-        }
-        if (!found) {
-            // Never leave an unnormalised raw sample in `lit` for a budget-culled pixel:
-            // borrow a same-hemisphere ring1 neighbour using only its own w1 firefly-suppressed
-            // weight (never dividing by a mismatched roughness group's w2_m), or write zero.
-            for (uint i = 0u; i < 8u; ++i) {
-                int2 d = ring1[(h + i) & 7u];
-                uint nx = uint(int(lx) + d.x);
-                uint ny = uint(int(ly) + d.y);
-                if (tile_yr[ny][nx].y >= 0.0 && dot(decode_normal(tile_n[ny][nx]), n0) >= 0.7) {
-                    uint fwx = uint(int(wx) + d.x);
-                    uint fwy = uint(int(wy) + d.y);
-                    float fy = tile_yr[ny][nx].x;
-                    float fw1_0 = 1.0 / (1.0 + s1 * fy);
-                    float fw1_m = w1m_tile[fwy][fwx];
-                    float3 frgb = samples[uint2(int2(dtid.xy) + d)].rgb;
-                    frgb = isfinite(frgb) ? max(frgb, 0.0) : 0.0;
-                    lit[dtid.xy] = packed(frgb * (fw1_0 / fw1_m) * out_mul);
-                    return;
-                }
-            }
+        if (word0 != 0xffffffffu && (word0 & 0x20000000u) != 0u) {
             lit[dtid.xy] = 0u;
-            return;
         }
-    } else {
-        n0 = decode_normal(tile_n[ly][lx]);
+        return;
+    }
+    // Mirror / smooth-clearcoat pixels (bit 27) are traced at 1.00 spp in 03e3e26783a5799b.
+    float rate_scale = (word0 & 0x08000000u) != 0u ? 1.0 : inv_rate;
+    if (!valid_params) {
+        if (rate_scale != 1.0) {
+            float3 rgb = samples[dtid.xy].rgb;
+            rgb = isfinite(rgb) ? max(rgb, 0.0) : 0.0;
+            lit[dtid.xy] = packed(rgb * rate_scale);
+        }
+        return;
     }
 
-    uint slx = uint(int(lx) + sample_off.x);
-    uint sly = uint(int(ly) + sample_off.y);
-    uint swx = uint(int(wx) + sample_off.x);
-    uint swy = uint(int(wy) + sample_off.y);
-    float y0 = tile_yr[sly][slx].x;
+    float y0 = yr0.x;
+    float r0 = yr0.y;
+    float3 n0 = decode_normal(tile_n[ly][lx]);
     int wr = int(min(win_radius, 4u));
     float sum_w2 = 0.0;
     float cnt_w2 = 0.0;
@@ -308,11 +256,11 @@ void weight_norm(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dt
         }
     }
     float w1_0 = 1.0 / (1.0 + s1 * y0);
-    float w1_m = w1m_tile[swy][swx];
-    float w2_0 = w2_tile[swy][swx];
+    float w1_m = w1m_tile[gtid.y][gtid.x];
+    float w2_0 = w2_tile[wy][wx];
     float w2_m = cnt_w2 > 0.0 ? (sum_w2 / cnt_w2) : w2_0;
-    float factor = (w1_0 / w1_m) * (w2_0 / w2_m) * out_mul;
-    float3 rgb = samples[uint2(int2(dtid.xy) + sample_off)].rgb;
+    float factor = (w1_0 / w1_m) * (w2_0 / w2_m) * out_mul * rate_scale;
+    float3 rgb = samples[dtid.xy].rgb;
     rgb = isfinite(rgb) ? max(rgb, 0.0) : 0.0;
     lit[dtid.xy] = packed(rgb * factor);
 }
@@ -454,11 +402,10 @@ pub(crate) fn apply(
     let cpu = |k: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((first + k) * pass.step) as usize };
     let mat_srv = material_words.map(|w| crate::descriptor::host::srv_desc(&w));
     let exp_srv = exposure_words.map(|w| crate::descriptor::host::srv_desc(&w));
-    let frame = super::reflection_sample_frame();
     let flags = u32::from(c.scales_gpu.is_some())
-        | (u32::from(c.frame_gpu.is_some()) << 1)
-        | (frame << 8);
-    let root_constants: [u32; 8] = [
+        | (u32::from(c.frame_gpu.is_some()) << 1);
+    let inv_rate = super::reflection_opaque_inv_rate();
+    let root_constants: [u32; 9] = [
         flags,
         c.in_scale.to_bits(),
         c.out_scale.to_bits(),
@@ -467,6 +414,7 @@ pub(crate) fn apply(
         c.spatial_taps.to_bits(),
         win_radius,
         0.1f32.to_bits(),
+        inv_rate.to_bits(),
     ];
     let l = &list.list;
     // SAFETY: an open list; slots of our heap; live resources in the states set above.

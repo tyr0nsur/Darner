@@ -123,7 +123,47 @@ void main(uint3 id : SV_DispatchThreadID) {
         n_dot_v = saturate(dot(n, -normalize(ray)));
     }
     uint2 grid = uint2(distance_width, distance_height);
-    float distance = distance_in[min(id.xy * grid / uint2(width, height), grid - 1)].x;
+    int2 center = int2(min(id.xy * grid / uint2(width, height), grid - 1));
+    float distance = distance_in[center].x;
+    if (distance == 0.0) {
+        const int2 offsets[8] = {
+            int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1),
+            int2(-1, -1), int2(1, -1), int2(-1, 1), int2(1, 1)
+        };
+        float best_sep = 16.0;
+        [unroll]
+        for (uint i = 0u; i < 8u; ++i) {
+            int2 sp = center + offsets[i];
+            if (any(sp < 0) || any(sp >= int2(grid))) {
+                continue;
+            }
+            float d = distance_in[sp].x;
+            if (d == 0.0 || !isfinite(d)) {
+                continue;
+            }
+            int2 lp = int2(id.xy) + offsets[i];
+            if (any(lp < 0) || any(lp >= int2(width, height))) {
+                continue;
+            }
+            uint2 nlayer = layer_in[lp];
+            float ngdepth = asfloat(nlayer.y);
+            if ((nlayer.x & 0xffffff) == 0 || !(ngdepth > 0.0)) {
+                continue;
+            }
+            uint np = nlayer.x & 0xffffff;
+            float2 ne = float2((float)(np & 0xfff), (float)((np >> 12) & 0xfff)) / 2047.5 - 1.0;
+            float3 nn = float3(ne, 1.0 - abs(ne.x) - abs(ne.y));
+            float nt = saturate(-nn.z);
+            nn.x -= nn.x >= 0.0 ? nt : -nt;
+            nn.y -= nn.y >= 0.0 ? nt : -nt;
+            nn = normalize(nn);
+            float sep = dot(float2(offsets[i]), float2(offsets[i]));
+            if (sep < best_sep && dot(n, nn) > 0.95) {
+                distance = d;
+                best_sep = sep;
+            }
+        }
+    }
     float hit = distance > 0.0 ? distance : (distance == 0.0 ? 0.0 : 65504.0);
     specular_out[id.xy] = float4(EnvBRDFApprox2(0.04, roughness * roughness, n_dot_v), 1.0);
     normals_out[id.xy] = float4(n, roughness);

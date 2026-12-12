@@ -1664,6 +1664,14 @@ const HOLD_EMPTY: Duration = Duration::from_secs(3);
 /// its creations from then are in play.
 static PHASES_DONE: AtomicBool = AtomicBool::new(false);
 
+/// Whether the title's render phases are built (or the render-phase detour
+/// was not placed for this build): before then, raising
+/// `g_frame_reset_request` runs frame-reset callbacks against null
+/// render-phase pointers.
+pub(crate) fn render_phases_ready() -> bool {
+    !PHASES_HOOKED.load(Ordering::Relaxed) || PHASES_DONE.load(Ordering::Relaxed)
+}
+
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);

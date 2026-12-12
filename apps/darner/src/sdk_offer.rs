@@ -119,10 +119,12 @@ fn plan(upscaler: Pick, generation: bool, generator: Pick, streamline: bool, rtx
 
 /// Whether NVIDIA's files are missing: the model folder (`darner_gpu::dlss::model_folder`)
 /// lacks DLSS's model, or frame generation's where `dlssg` wants it; or Streamline, where
-/// wanted, is not found (`streamline_found`).
-fn nvidia_missing(model: Option<&Path>, dlssg: bool, streamline_found: bool) -> bool {
+/// wanted, is not found (`streamline_found`); or Ray Reconstruction's where `rr` wants it.
+fn nvidia_missing(model: Option<&Path>, dlssg: bool, streamline_found: bool, rr: bool) -> bool {
     let has = |m: &Path, f: &str| m.join(f).is_file();
-    let model_ok = model.is_some_and(|m| has(m, fetched::DLSS_MODEL) && (!dlssg || has(m, fetched::DLSSG_MODEL)));
+    let model_ok = model.is_some_and(|m| {
+        has(m, fetched::DLSS_MODEL) && (!dlssg || has(m, fetched::DLSSG_MODEL)) && (!rr || has(m, fetched::DLSSD_MODEL))
+    });
     !model_ok || !streamline_found
 }
 
@@ -339,7 +341,10 @@ pub(crate) fn at_start(exe: &Path) {
     if plan.dlss {
         let model = darner_gpu::dlss::model_folder().map(PathBuf::from);
         let streamline_found = !plan.streamline || darner_gpu::slfg::find_runtime().is_ok();
-        if nvidia_missing(model.as_deref(), plan.dlssg, streamline_found) {
+        // Ray Reconstruction asked (`DARNER_RR=1` or F1's row): its own model too.
+        let rr = std::env::var_os("DARNER_RR").is_some_and(|v| v == "1")
+            || settings.and_then(|s| darner_hle::settings::menu_value(s, "ray_reconstruction")).is_some_and(|v| v.trim() == "1");
+        if nvidia_missing(model.as_deref(), plan.dlssg, streamline_found, rr) {
             offer(Kind::Nvidia, plan.dlss_picked, None);
         }
     }
@@ -411,15 +416,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let model = root.join("dlss");
         std::fs::create_dir_all(&model).unwrap();
-        assert!(nvidia_missing(None, false, true));
-        assert!(nvidia_missing(Some(&model), false, true));
+        assert!(nvidia_missing(None, false, true, false));
+        assert!(nvidia_missing(Some(&model), false, true, false));
         std::fs::write(model.join(fetched::DLSS_MODEL), b"x").unwrap();
-        assert!(!nvidia_missing(Some(&model), false, true));
+        assert!(!nvidia_missing(Some(&model), false, true, false));
         // nvngx_dlss.dll alone (the RTX 5070 start): frame generation's model is missing.
-        assert!(nvidia_missing(Some(&model), true, true));
+        assert!(nvidia_missing(Some(&model), true, true, false));
         std::fs::write(model.join(fetched::DLSSG_MODEL), b"x").unwrap();
-        assert!(!nvidia_missing(Some(&model), true, true));
-        assert!(nvidia_missing(Some(&model), true, false), "Streamline wanted and not found");
+        assert!(!nvidia_missing(Some(&model), true, true, false));
+        assert!(nvidia_missing(Some(&model), true, false, false), "Streamline wanted and not found");
+        // Ray Reconstruction asked: its model is wanted too.
+        assert!(nvidia_missing(Some(&model), true, true, true));
+        std::fs::write(model.join(fetched::DLSSD_MODEL), b"x").unwrap();
+        assert!(!nvidia_missing(Some(&model), true, true, true));
         let amd = root.join("fsr");
         std::fs::create_dir_all(&amd).unwrap();
         assert!(amd_missing(None));

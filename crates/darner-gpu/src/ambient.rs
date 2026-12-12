@@ -52,8 +52,9 @@
 //! the existing stand-in to be enabled, and does not read depth or UI pixels.
 //!
 //! `DARNER_AMBIENT_SHADE=<strength>,<radius in metres>` sets the creases.
-//! `DARNER_AMBIENT_ONCE=1`: one bounce of the title's own light, without the
-//! stand-in's light coming back to it ([`once`]).
+//! `DARNER_AMBIENT_ONCE=1` or `subtract[:<reflectance>]`: one bounce of the
+//! title's own light, without the stand-in's light coming back to it
+//! ([`once`]).
 //!
 //! The air of a room is lit by the same probes: without rays they hold the
 //! sky's light indoors too, a brown veil at sunset. `DARNER_AMBIENT_AIR`
@@ -349,8 +350,8 @@ fn specular() -> Option<Specular> {
     *SET.get_or_init(|| parse_specular(&std::env::var("DARNER_AMBIENT_SPECULAR").unwrap_or_default()))
 }
 
-/// `DARNER_AMBIENT_ONCE=1`: the estimate is one bounce of the light the
-/// title's own lighting put there, not of the stand-in's too.
+/// `DARNER_AMBIENT_ONCE`: one bounce of the light the title's own lighting put
+/// there, not of the stand-in's too.
 ///
 /// The light the visible surfaces send out (the estimate's source) is that of
 /// the frame before, which the stand-in had raised: its own light comes back
@@ -359,14 +360,72 @@ fn specular() -> Option<Specular> {
 /// the light settles at `level * e / (1 - level * a)` instead of
 /// `level * (a * l + e)`: at 0.8 and walls that send out 0.6, 1.9 times
 /// one bounce, more near pale surfaces and lamps (the overexposed rooms).
-/// With this switch the raise notes, at the 25 places of each cell that the
-/// next keep reads, which share of the light there is the title's own; the
-/// keep counts each place's light by that share. Light that is the
-/// surface's own (lamps) is counted down as well where the stand-in raised
-/// it: shortcut, no albedo to tell the two apart.
-fn once() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("DARNER_AMBIENT_ONCE").is_some_and(|v| v == "1"))
+///
+/// - `1`: the raise notes, at the 25 places of each cell that the next keep
+///   reads, which share of the diffuse resolve is the title's own (`was / now`);
+///   the keep counts each place's light by that share. Where the title's own
+///   diffuse resolve left zero indoors (rays off), `was / now` is zero even on
+///   directly lit walls and lamps, so their direct bounce is dropped too.
+/// - `subtract` (default reflectance `0.65`) or `subtract:<0..1>`: the raise
+///   notes the indirect light it actually added (`max(now - was, 0)`), and the
+///   keep subtracts `reflectance * added` from the raw radiance sample (clamped
+///   at `0`) before the bright-sample clamp. Because the shader subtracts a
+///   fixed `reflectance` regardless of surface albedo, cancellation is exact at
+///   `a == reflectance` (`0.65`): darker surfaces (`a < reflectance`) also lose
+///   `(reflectance - a) * added` of their own direct light and emission and
+///   settle under one bounce (for a directly lit surface,
+///   `level * a * d / (1 + level * (reflectance - a))`: about 0.78x at `a = 0.3`
+///   and 0.69x at `a = 0.1` for `level = 0.8`), while paler surfaces
+///   (`a > reflectance`) keep partial feedback above one bounce. Unlike `1`,
+///   directly lit interiors still contribute bounce when `was == 0`; outdoors
+///   where the title's sky light already meets or exceeds the estimate
+///   (`added == 0`), nothing is subtracted.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum OnceMode {
+    Off,
+    Ratio,
+    Subtract(f32),
+}
+
+const DEFAULT_SUBTRACT_REFLECTANCE: f32 = 0.65;
+
+fn parse_once(set: &str) -> OnceMode {
+    let set = set.trim();
+    if set == "1" {
+        return OnceMode::Ratio;
+    }
+    if set.eq_ignore_ascii_case("subtract") {
+        return OnceMode::Subtract(DEFAULT_SUBTRACT_REFLECTANCE);
+    }
+    if let Some(rest) = set.strip_prefix("subtract:").or_else(|| set.strip_prefix("SUBTRACT:")) {
+        return rest
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0)
+            .map_or(OnceMode::Off, OnceMode::Subtract);
+    }
+    OnceMode::Off
+}
+
+fn once_word(mode: OnceMode) -> f32 {
+    match mode {
+        OnceMode::Off => 0.0,
+        OnceMode::Ratio => 1.0,
+        OnceMode::Subtract(reflectance) => -reflectance,
+    }
+}
+
+/// Active `DARNER_AMBIENT_ONCE` feedback-removal mode (see [`OnceMode`]).
+fn once() -> OnceMode {
+    static MODE: OnceLock<OnceMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_once(&std::env::var("DARNER_AMBIENT_ONCE").unwrap_or_default());
+        if let OnceMode::Subtract(reflectance) = mode {
+            tracing::info!(reflectance, "the stand-in subtracts its own added bounce (DARNER_AMBIENT_ONCE=subtract)");
+        }
+        mode
+    })
 }
 
 /// The most the air scatters, as a multiple of the light around
@@ -444,8 +503,9 @@ cbuffer Set : register(b0) {
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
-// CELLS + 1 on where they are, from SHARES on the share of the title's own
-// light at each of the 25 places of a cell the keep reads (x; y: written).
+// CELLS + 1 on where they are, from SHARES on per-sample feedback records at
+// each of the 25 places of a cell the keep reads (once > 0: x share, y valid;
+// once < 0: rgb indirect light added by raise, w valid).
 #define SHARES (2 * CELLS + 1)
 RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
@@ -480,10 +540,16 @@ void keep(uint3 at : SV_DispatchThreadID) {
         uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
         float3 c = max(radiance[p], 0.0);
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
+        float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
+        // Subtractive feedback removal (`DARNER_AMBIENT_ONCE=subtract`): take
+        // off the stand-in's own added indirect light scaled by fixed `-once`
+        // before clamping bright samples (exact at albedo == -once; darker
+        // surfaces lose some direct light/emission, paler ones keep partial
+        // feedback).
+        if (once < 0.0 && share.w > 0.0) c = max(c - (-once) * share.rgb, 0.0);
         // Lamps and glints count, but not for everything.
         c /= max(1.0, dot(c, LUMA) / 20.0);
-        // Not the stand-in's own light, reflected (`once`).
-        float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
+        // Not the stand-in's own light, reflected (`once=1`).
         sum += once > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
     }
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
@@ -775,16 +841,22 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // Never under `least` times the estimate (1 without rays; the band's with them).
     float3 now = max(was, found * least);
     light[p] = pack(now);
-    if (once > 0.0) {
+    if (once != 0.0) {
         // At the places the next keep reads, the share of the light that is
-        // the title's own.
+        // the title's own (`once > 0`), or the indirect light the stand-in
+        // added (`once < 0`, `w = 1` written).
         float2 gc = (float2(p) + 0.5) / size * float2(CX, CY);
         uint2 cell = min(uint2(gc), uint2(CX - 1, CY - 1));
         uint2 k = min(uint2((gc - float2(cell)) * 5.0), uint2(4, 4));
         uint2 q = uint2((float2(cell) + (float2(k) + 0.5) / 5.0) * size / float2(CX, CY));
         if (q.x == uint(p.x) && q.y == uint(p.y)) {
-            float share = dot(was, LUMA) / max(dot(now, LUMA), 1e-6);
-            cells[SHARES + (cell.y * CX + cell.x) * 25 + k.y * 5 + k.x] = float4(share, 1.0, 0.0, 0.0);
+            uint slot = SHARES + (cell.y * CX + cell.x) * 25 + k.y * 5 + k.x;
+            if (once > 0.0) {
+                float share = dot(was, LUMA) / max(dot(now, LUMA), 1e-6);
+                cells[slot] = float4(share, 1.0, 0.0, 0.0);
+            } else {
+                cells[slot] = float4(max(now - was, 0.0), 1.0);
+            }
         }
     }
 }
@@ -1349,7 +1421,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[8] = 0.04f32.to_bits();
     words[MOST] = most.to_bits();
     words[10] = if role == Role::Alpha { alpha() } else { air() }.to_bits();
-    words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
+    words[11] = once_word(once()).to_bits();
     words[12] = u32::from(chroma_scrub());
     words[LEAST] = least.to_bits();
     let l = &list.list;
@@ -1658,6 +1730,113 @@ mod tests {
         }
         // Where the title's light is above the estimate nothing changes.
         assert_eq!(settle(0.8, 0.6, &[1.0, 1.0], true), vec![1.0, 1.0]);
+    }
+
+    #[test]
+    fn once_setting() {
+        assert_eq!(parse_once(""), OnceMode::Off);
+        assert_eq!(parse_once("0"), OnceMode::Off);
+        assert_eq!(parse_once("off"), OnceMode::Off);
+        assert_eq!(parse_once("1"), OnceMode::Ratio);
+        assert_eq!(parse_once(" 1 "), OnceMode::Ratio);
+        assert_eq!(parse_once("subtract"), OnceMode::Subtract(DEFAULT_SUBTRACT_REFLECTANCE));
+        assert_eq!(parse_once(" SUBTRACT "), OnceMode::Subtract(DEFAULT_SUBTRACT_REFLECTANCE));
+        assert_eq!(parse_once("subtract:0.5"), OnceMode::Subtract(0.5));
+        assert_eq!(parse_once("subtract:1.0"), OnceMode::Subtract(1.0));
+        assert_eq!(parse_once("subtract:0"), OnceMode::Off);
+        assert_eq!(parse_once("subtract:-0.5"), OnceMode::Off);
+        assert_eq!(parse_once("subtract:1.5"), OnceMode::Off);
+        assert_eq!(parse_once("subtract:nan"), OnceMode::Off);
+        assert_eq!(once_word(OnceMode::Off), 0.0);
+        assert_eq!(once_word(OnceMode::Ratio), 1.0);
+        assert_eq!(once_word(OnceMode::Subtract(0.65)), -0.65);
+    }
+
+    /// Two-surface interior model separating direct lighting (`direct`, seen
+    /// in `radiance`, absent from the indirect probe buffer `was`) from the
+    /// title's indirect resolve (`was`), matching how `keep` and `raise` act
+    /// on an interior with ray tracing off (`was == 0` everywhere).
+    fn settle_split(level: f32, a: f32, direct: &[f32], was: &[f32], mode: OnceMode) -> Vec<f32> {
+        let mut now = was.to_vec();
+        let mut ratio = vec![1.0f32; direct.len()];
+        let mut added = vec![0.0f32; direct.len()];
+        for _ in 0..500 {
+            let sent: f32 = direct
+                .iter()
+                .zip(&now)
+                .enumerate()
+                .map(|(i, (&d, &ind))| {
+                    let c = a * (d + ind);
+                    match mode {
+                        OnceMode::Off => c,
+                        OnceMode::Ratio => c * ratio[i],
+                        OnceMode::Subtract(k) => (c - k * added[i]).max(0.0),
+                    }
+                })
+                .sum::<f32>()
+                / direct.len() as f32;
+            for (i, &w) in was.iter().enumerate() {
+                now[i] = w.max(level * sent);
+                ratio[i] = w / now[i].max(1e-6);
+                added[i] = (now[i] - w).max(0.0);
+            }
+        }
+        now
+    }
+
+    /// Indoors with rays off (`was = [0, 0]`) and one directly lit wall
+    /// (`direct = [1, 0]`): `OnceMode::Ratio` (`=1`) zeroes out the direct
+    /// bounce (`was / now == 0`), `OnceMode::Off` amplifies pale walls
+    /// (`a = 0.8`) to 2.78x one bounce, and `OnceMode::Subtract(0.65)` is exact
+    /// at `a = 0.65`, stays slightly over one bounce on pale walls (`a = 0.8`),
+    /// and settles measurably under one bounce on dark walls (`a = 0.2`) where
+    /// subtracting `0.65 * added` eats into the surface's own direct bounce.
+    #[test]
+    fn subtractive_once_keeps_direct_indoor_bounce_and_damps_pale_walls() {
+        let one_bounce_pale = 0.8 * 0.8 * 0.5; // 0.32
+        let off = settle_split(0.8, 0.8, &[1.0, 0.0], &[0.0, 0.0], OnceMode::Off)[1];
+        let ratio = settle_split(0.8, 0.8, &[1.0, 0.0], &[0.0, 0.0], OnceMode::Ratio)[1];
+        let sub = settle_split(0.8, 0.8, &[1.0, 0.0], &[0.0, 0.0], OnceMode::Subtract(0.65))[1];
+        assert!(ratio < 1e-4, "multiplicative once collapses lit interiors: {ratio}");
+        assert!(off > 2.5 * one_bounce_pale, "without feedback removal pale walls blow out: {off}");
+        assert!(
+            sub > one_bounce_pale && (sub - one_bounce_pale).abs() < 0.06,
+            "pale walls (a > 0.65) should sit slightly above one bounce ({one_bounce_pale}), got {sub}"
+        );
+
+        // Exact reflectance match (a = 0.65): cancels self-feedback to exact one bounce.
+        let one_bounce_exact = 0.8 * 0.65 * 0.5; // 0.26
+        let sub_exact = settle_split(0.8, 0.65, &[1.0, 0.0], &[0.0, 0.0], OnceMode::Subtract(0.65))[1];
+        assert!(
+            (sub_exact - one_bounce_exact).abs() < 1e-4,
+            "a = 0.65 should match one bounce ({one_bounce_exact}), got {sub_exact}"
+        );
+
+        // Medium walls (a = 0.5): slightly under one bounce.
+        let one_bounce_mid = 0.8 * 0.5 * 0.5; // 0.20
+        let sub_mid = settle_split(0.8, 0.5, &[1.0, 0.0], &[0.0, 0.0], OnceMode::Subtract(0.65))[1];
+        assert!(
+            sub_mid < one_bounce_mid && (sub_mid - one_bounce_mid).abs() < 0.02,
+            "medium walls should stay near one bounce ({one_bounce_mid}), got {sub_mid}"
+        );
+
+        // Dark walls (a = 0.2 < 0.65): over-subtraction removes (0.65 - 0.2) * added
+        // from the lit wall's radiance (and clamps the unlit wall to 0), settling at
+        // one_bounce / (1 + 0.5 * level * (0.65 - a)) = 0.08 / 1.18 ~= 0.0678 (< one bounce,
+        // but well above OnceMode::Ratio's zero collapse).
+        let one_bounce_dark = 0.8 * 0.2 * 0.5; // 0.08
+        let expected_dark = one_bounce_dark / (1.0 + 0.5 * 0.8 * (0.65 - 0.2));
+        let sub_dark = settle_split(0.8, 0.2, &[1.0, 0.0], &[0.0, 0.0], OnceMode::Subtract(0.65))[1];
+        let ratio_dark = settle_split(0.8, 0.2, &[1.0, 0.0], &[0.0, 0.0], OnceMode::Ratio)[1];
+        assert!(ratio_dark < 1e-4, "multiplicative once collapses dark interiors: {ratio_dark}");
+        assert!(
+            sub_dark < one_bounce_dark && (sub_dark - expected_dark).abs() < 1e-4,
+            "dark walls (a = 0.2) should settle at {expected_dark:.4} (under one bounce {one_bounce_dark}), got {sub_dark}"
+        );
+
+        // Outdoors where sky probes already exceed the estimate (`added == 0`): untouched.
+        let outdoor = settle_split(0.8, 0.8, &[1.0, 0.0], &[1.0, 1.0], OnceMode::Subtract(0.65));
+        assert_eq!(outdoor, vec![1.0, 1.0]);
     }
 
     /// A single NaN, Inf, or negative channel is scrubbed without zeroing

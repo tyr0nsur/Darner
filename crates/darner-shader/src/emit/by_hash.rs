@@ -853,9 +853,13 @@ mod tests {
 
     #[test]
     fn tag13_includes_local_waves() {
-        // `0x1aa247ed3653b616` has `Rule::LocalWaves` which falls back to `own_bits::find`.
-        const H: u64 = 0x1aa247ed3653b616;
-        assert_eq!(rule_of(H), Some(Rule::LocalWaves));
+        // A program listed with `Rule::LocalWaves` falls back to `own_bits::find`. The water's
+        // `0x1aa247ed3653b616`, the last one listed, moved to `Rule::LanePairs` (issue 664), so
+        // the check runs only while one is listed.
+        let Some(&(H, _)) = WHOLE.iter().find(|(_, r)| *r == Rule::LocalWaves) else {
+            assert_eq!(rule_of(0x1aa2_47ed_3653_b616), Some(Rule::LanePairs));
+            return;
+        };
         let p = cs_program(true, [128, 1, 1]);
         let mut tags = Vec::new();
         let _ = rules_digest(H, Some(&p), Rules::default(), true, Some(&mut tags));

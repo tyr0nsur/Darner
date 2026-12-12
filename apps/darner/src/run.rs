@@ -13,6 +13,7 @@ pub fn run(
     stream_budget: Option<u64>,
     card_budget: Option<u64>,
     title_args: &[String],
+    close_start_console: bool,
 ) -> Result<()> {
     use std::sync::Arc;
     use darner_hle::{HleResolver, HostPolicy};
@@ -345,6 +346,9 @@ pub fn run(
     // SAFETY: imports are bound; from here on we run title code.
     let main =
         unsafe { image.clone().spawn_main(dlls, darner_hle::modules::placement::title_thread)? };
+    // Setup succeeded and no startup prompt is pending. The play log's pipes
+    // are already installed, so a private launcher console can now go away.
+    crate::bare_start::close_own_console_after_start(close_start_console);
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
@@ -618,32 +622,23 @@ fn apply_rr_patches(hash: &str, base: usize) {
     let quality = darner_hle::settings::rr_reflection_quality();
     dlss::set_reflection_quality(quality);
     let mut applied = 0usize;
-    let mut grid_sites = Vec::new();
     for p in sites {
-        let is_grid = p.name == "full-resolution reflection trace";
-        let write = if is_grid && quality == 0 { p.expect } else { p.write };
         // SAFETY: the build hash matches `KNOWN_BUILDS`, `darner_loader::patch` verifies
         // the exact stock bytes before writing, and no title thread has started yet.
-        match unsafe { darner_loader::patch(base + p.rva, p.expect, write) } {
-            Ok(()) => {
-                applied += 1;
-                if is_grid {
-                    grid_sites.push(base + p.rva);
-                }
-            }
+        match unsafe { darner_loader::patch(base + p.rva, p.expect, p.write) } {
+            Ok(()) => applied += 1,
             Err(e) => {
                 tracing::warn!("title patch    DARNER_RR=1, {} at title+{:#x} not applied: {e}", p.name, p.rva);
             }
         }
     }
     if applied == sites.len() {
-        darner_hle::settings::register_rr_grid_sites(&grid_sites);
         dlss::set_reflection_routes(true, true);
         let tier = match quality {
-            0 => "low (half-grid, adaptive budget)",
-            1 => "medium (full-grid, adaptive budget)",
-            2 => "high (full-grid, keep all glass rays)",
-            _ => "ultra (full-grid, keep all opaque and glass rays)",
+            0 => "low (full-grid, 0.25 spp)",
+            1 => "medium (full-grid, 0.50 spp)",
+            2 => "high (full-grid, 0.75 spp)",
+            _ => "ultra (full-grid, 1.00 spp)",
         };
         println!("title patch    DARNER_RR=1: {applied} Ray Reconstruction patches applied; reflection_quality={tier}");
     } else {

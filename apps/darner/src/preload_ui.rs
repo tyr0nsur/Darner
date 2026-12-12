@@ -296,7 +296,10 @@ fn log_path_in(logs: &Path, now: u64, pid: u32) -> Option<PathBuf> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with(LOG_PREFIX))
+        .filter(|e| {
+            e.file_name().to_str().is_some_and(|n| n.starts_with(LOG_PREFIX) && n.ends_with(".log"))
+                && e.file_type().is_ok_and(|t| t.is_file())
+        })
         .map(|e| (e.file_name(), e.path()))
         .collect();
     // The stamp in the name sorts by time.
@@ -898,13 +901,16 @@ mod tests {
             std::fs::write(dir.join(format!("{LOG_PREFIX}2026120{i}-000000-1.log")), "x").unwrap();
         }
         std::fs::write(dir.join("play.log"), "kept").unwrap();
+        let report = format!("{LOG_PREFIX}20261201-report.zip");
+        std::fs::write(dir.join(&report), "saved report").unwrap();
         let path = log_path_in(&dir, 1_796_385_600, 42).unwrap();
         let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         left.sort();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(path.file_name().unwrap(), "darner-preload-20261204-120000-42.log");
-        // four old ones and play.log: with the new one, five preload logs
-        assert_eq!(left.len(), 5, "{left:?}");
+        // Four old preload logs, the play log and the report ZIP.
+        assert_eq!(left.len(), 6, "{left:?}");
+        assert!(left.contains(&report));
         assert!(left.contains(&"play.log".to_owned()));
         assert!(!left.contains(&format!("{LOG_PREFIX}20261202-000000-1.log")));
         assert!(left.contains(&format!("{LOG_PREFIX}20261206-000000-1.log")));

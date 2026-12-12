@@ -313,13 +313,65 @@ fn ground_alpha() -> u8 {
 /// The panel painted for an output `height` lines high (the scale Darner's boxes take,
 /// [`ui_scale`]), as the overlay takes a painted picture: its size and RGBA pixels.
 pub(super) fn paint(rows: &[StatRow], graphs: Option<&[Vec<f32>]>, below: &[StatRow], height: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
-    let c = render_stats(rows, graphs, below, ui_scale(height.max(1)))?;
+    let pct = ui_scale(height.max(1));
+    let (rows, graphs, below) = fit(rows, graphs, below, pct, room(height));
+    let c = render_stats(rows, graphs, below, pct)?;
     Some((c.width, c.height, c.rgba(theme::BG, ground_alpha())))
+}
+
+/// How high the panel may be on an output `height` lines high: the output less the corner's
+/// inset above and below. A picture any higher is not drawn at all, so the panel would vanish.
+fn room(height: u32) -> u32 {
+    height.saturating_sub(2 * (14 * height).div_ceil(941))
+}
+
+/// The rows, graphs and rows under them that fit in `limit` lines: the rows under the graphs
+/// go first, from the last, then the graphs, then the rows from the last (and a dividing line
+/// left last). The panel then stays on the screen, shorter, instead of not being drawn.
+fn fit<'a, G: ?Sized>(rows: &'a [StatRow], graphs: Option<&'a G>, below: &'a [StatRow], pct: u32, limit: u32) -> (&'a [StatRow], Option<&'a G>, &'a [StatRow]) {
+    let (mut r, mut g, mut b) = (rows.len(), graphs, below.len());
+    while stats_places(&rows[..r], g.is_some(), &below[..b], pct).height > limit {
+        if b > 0 {
+            b -= 1;
+        } else if g.is_some() {
+            g = None;
+        } else if r > 0 {
+            r -= 1;
+            while r > 0 && matches!(rows[r - 1], StatRow::Divider) {
+                r -= 1;
+            }
+        } else {
+            break;
+        }
+    }
+    (&rows[..r], g, &below[..b])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panel_too_high_for_the_output_is_cut_to_fit_not_dropped() {
+        let row = || metric("FPS", "60".into(), theme::TEXT);
+        let rows: Vec<StatRow> = (0..120).map(|_| row()).collect();
+        let below: Vec<StatRow> = (0..20).map(|_| StatRow::Line("part".into())).collect();
+        let graphs: Vec<Vec<f32>> = vec![vec![0.5; 4]; GRAPHS];
+        let height = 720;
+        let pct = ui_scale(height);
+        // As it is, it is higher than the output.
+        assert!(stats_places(&rows, true, &below, pct).height > room(height));
+        let (r, g, b) = fit(&rows, Some(graphs.as_slice()), &below, pct, room(height));
+        assert!(stats_places(r, g.is_some(), b, pct).height <= room(height));
+        // What goes first: the rows under the graphs, then the graphs; the top rows stay.
+        assert!(b.is_empty() && g.is_none() && !r.is_empty());
+        let (_, h, _) = paint(&rows, Some(graphs.as_slice()), &below, height).expect("painted");
+        assert!(h <= room(height));
+        // A panel that fits keeps everything.
+        let few = &rows[..3];
+        let (r, g, b) = fit(few, Some(graphs.as_slice()), &below[..2], pct, room(height));
+        assert_eq!((r.len(), g.is_some(), b.len()), (3, true, 2));
+    }
 
     fn piece(name: &str, amount: u64) -> Piece {
         Piece { name: name.to_owned(), full: name.to_owned(), amount, count: None, color: theme::CYAN }

@@ -153,7 +153,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (g.z != 0 && g.x * g.y > GROUPS / g.z) {
             g = uint3(0, 0, 0);
         }
-        cost = g.x * g.y * g.z * 64u;
+        // A dispatch in parts is not charged to the list's budget: it is
+        // bounded above (GROUPS, and twice 65,535 in x), and a list with
+        // many of them at a large render size must not run the last empty.
+        cost = split ? 0u : g.x * g.y * g.z * 64u;
         groups = g;
     } else if (active) {
         // Mesh dispatches: the console's are one-dimensional.

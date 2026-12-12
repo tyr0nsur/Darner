@@ -34,6 +34,9 @@ const STOCK: f32 = 2.0 / 3.0;
 const PROFILE: f32 = 1.0;
 /// The output Darner's native 1440p is for (the owner's target).
 const OUTPUT_1440P: (u32, u32) = (2560, 1440);
+/// A 4K output: native only when asked by name (`DARNER_NATIVE_1440P=1`), as the title's
+/// buffers are sized on the console for a 2560x1440 scene at most.
+const OUTPUT_4K: (u32, u32) = (3840, 2160);
 
 /// What the start knows when the scene's size is chosen.
 #[derive(Clone, Copy, Debug)]
@@ -91,7 +94,8 @@ fn plan(a: Asked) -> Plan {
         line: None,
     };
     let asked_on = a.render_1080p || a.native == Some(true);
-    let Some(output) = a.output.filter(|o| o.1 == OUTPUT_1440P.1) else {
+    let four_k = a.output == Some(OUTPUT_4K) && a.native == Some(true) && !a.render_1080p;
+    let Some(output) = a.output.filter(|o| o.1 == OUTPUT_1440P.1 || four_k) else {
         return if asked_on {
             say("display        native 1440p left out: it needs a 1440-line output (F10 Resolution 2560x1440 or DARNER_RESOLUTION=2560x1440)".to_owned())
         } else {
@@ -131,7 +135,7 @@ fn plan(a: Asked) -> Plan {
         // The base's native output profile draws the scene at the output's size already.
         return quiet;
     }
-    if output != OUTPUT_1440P {
+    if output != OUTPUT_1440P && output != OUTPUT_4K {
         return quiet;
     }
     if a.native == Some(false) {
@@ -148,7 +152,7 @@ fn plan(a: Asked) -> Plan {
             scene: output,
         }),
         line: Some(format!(
-            "display        {}x{} SDR, scene {}x{} (native 1440p, the title's own temporal pass at scale 1)",
+            "display        {}x{} SDR, scene {}x{} (native, the title's own temporal pass at scale 1)",
             output.0, output.1, output.0, output.1
         )),
     }
@@ -276,6 +280,16 @@ mod tests {
             .patch,
             None
         );
+    }
+
+    #[test]
+    fn a_4k_output_is_native_only_when_asked() {
+        let at_4k = Asked { output: Some(OUTPUT_4K), ..asked() };
+        assert_eq!(plan(at_4k).patch, None);
+        let p = plan(Asked { native: Some(true), ..at_4k });
+        assert_eq!(p.patch.map(|x| (x.to, x.scene)), Some((1.0, OUTPUT_4K)));
+        assert_eq!(plan(Asked { native: Some(true), layer_upscaler: true, ..at_4k }).patch, None);
+        assert_eq!(plan(Asked { native: Some(true), series_x: false, ..at_4k }).patch, None);
     }
 
     #[test]

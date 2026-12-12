@@ -188,16 +188,44 @@ pub unsafe fn hook_entry(entry: usize, prologue: &[u8], before: Before) -> Resul
 
 /// Writes `new` over the code at `at` if the bytes there are `expected`
 /// (refuses, changing nothing, otherwise; the error names what is there).
+/// `[base, base + size)` is the title image: the bytes are read, compared
+/// and written only where they lie inside it, and `new` must be exactly as
+/// long as the bytes checked, so nothing is written that was not compared
+/// first. Our own thunk pages are not part of the image; they are written
+/// when they are made ([`place`], `crate::tls`), not here.
 ///
 /// # Safety
 /// `at` is mapped title code that no thread runs yet.
-pub unsafe fn patch_bytes(at: usize, expected: &[u8], new: &[u8]) -> Result<()> {
-    // SAFETY: the caller's mapped code.
+pub unsafe fn patch_bytes(
+    base: usize,
+    size: usize,
+    at: usize,
+    expected: &[u8],
+    new: &[u8],
+) -> Result<()> {
+    if new.len() != expected.len() {
+        bail!(
+            "a patch of {} bytes over the {} checked at {at:#x} would write what it did not check",
+            new.len(),
+            expected.len()
+        );
+    }
+    if at
+        .checked_sub(base)
+        .and_then(|offset| offset.checked_add(new.len()))
+        .is_none_or(|end| end > size)
+    {
+        bail!(
+            "a patch of {} bytes at {at:#x} is not inside the image at {base:#x} ({size} bytes)",
+            new.len()
+        );
+    }
+    // SAFETY: the caller's mapped code, inside the image (checked above).
     let found = unsafe { std::slice::from_raw_parts(at as *const u8, expected.len()) };
     if found != expected {
         bail!("bytes at {at:#x} are {found:02x?}, expected {expected:02x?}");
     }
-    // SAFETY: the caller's promise.
+    // SAFETY: the caller's promise; the same bytes as those just compared.
     unsafe { write_code(at, new) }
 }
 
@@ -340,5 +368,65 @@ mod tests {
         let back = RETURNED.lock().unwrap().clone();
         assert_eq!(back.iter().map(|b| b.0).collect::<Vec<_>>(), [42, 15]);
         assert_eq!(back[0].1, seen[0].ret);
+    }
+
+    /// The image window bounds the patch: a range that starts before it or
+    /// leaves it is refused, and nothing is written. A buffer of our own
+    /// stands in for the image; it holds the bytes on either side too.
+    #[test]
+    fn a_patch_that_leaves_the_image_is_refused() {
+        let mut mem = [0xccu8; 64];
+        let image = mem.as_mut_ptr().wrapping_add(16);
+        let size = 32;
+        let expected = [0x48, 0x8b, 0x05, 0x11, 0x22, 0x33];
+        let new = [0x90; 6];
+        // SAFETY: memory of our own, written and read back only here; no
+        // thread runs it, and `patch_bytes` writes only what it documents.
+        unsafe {
+            // Wholly before the image: refused, and nothing written.
+            let before = image.wrapping_sub(expected.len());
+            std::ptr::copy_nonoverlapping(expected.as_ptr(), before, expected.len());
+            assert!(patch_bytes(image as usize, size, before as usize, &expected, &new).is_err());
+            assert_eq!(
+                std::slice::from_raw_parts(before, expected.len()),
+                &expected[..]
+            );
+            // Half in, half out: refused, and nothing written.
+            let edge = image.wrapping_add(size - 2);
+            std::ptr::copy_nonoverlapping(expected.as_ptr(), edge, expected.len());
+            assert!(patch_bytes(image as usize, size, edge as usize, &expected, &new).is_err());
+            assert_eq!(
+                std::slice::from_raw_parts(edge, expected.len()),
+                &expected[..]
+            );
+            // Wholly inside the image: written.
+            std::ptr::copy_nonoverlapping(expected.as_ptr(), image, expected.len());
+            assert!(patch_bytes(image as usize, size, image as usize, &expected, &new).is_ok());
+            assert_eq!(std::slice::from_raw_parts(image, new.len()), &new[..]);
+        }
+    }
+
+    /// A patch is written only over the bytes it compared: a longer `new`
+    /// would overwrite what the check never saw, a shorter one half-replaces
+    /// a checked instruction. Both are refused, changing nothing.
+    #[test]
+    fn a_patch_of_another_length_is_refused() {
+        let mut mem = [0xccu8; 16];
+        let image = mem.as_mut_ptr();
+        let expected = [0x48, 0x8b, 0x05, 0x11, 0x22];
+        // SAFETY: memory of our own, written and read back only here.
+        unsafe {
+            std::ptr::copy_nonoverlapping(expected.as_ptr(), image, expected.len());
+            assert!(patch_bytes(image as usize, 16, image as usize, &expected, &[0x90; 7]).is_err());
+            assert_eq!(
+                std::slice::from_raw_parts(image, expected.len()),
+                &expected[..]
+            );
+            assert!(patch_bytes(image as usize, 16, image as usize, &expected, &[0x90; 3]).is_err());
+            assert_eq!(
+                std::slice::from_raw_parts(image, expected.len()),
+                &expected[..]
+            );
+        }
     }
 }

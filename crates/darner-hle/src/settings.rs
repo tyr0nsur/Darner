@@ -181,13 +181,9 @@ static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
 static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 /// Whether the F10 settings menu overlay is currently open (lock-free read).
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
-/// Mapped addresses of the title's three reflection-grid preset words (`0x6b4_d780` etc.)
-/// registered once `DARNER_RR=1` title patches are applied; empty when RR is inactive.
-static RR_GRID_SITES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-
 /// Ray Reconstruction reflection quality tier from `settings.ini` (`reflection_quality`):
-/// 0 = low (half-grid, adaptive budget), 1 = medium (default: full-grid, adaptive budget),
-/// 2 = high (full-grid, keep all glass rays), 3 = ultra (full-grid, keep all opaque and glass rays).
+/// 0 = low (full-grid, 0.25 spp), 1 = medium (default: full-grid, 0.50 spp),
+/// 2 = high (full-grid, 0.75 spp), 3 = ultra (full-grid, 1.00 spp).
 pub fn rr_reflection_quality() -> u32 {
     let guard = state();
     let Some(s) = guard.as_ref() else { return 1 };
@@ -198,38 +194,8 @@ pub fn rr_reflection_quality() -> u32 {
         .map_or(1, |v| (v.round() as i32).clamp(0, 3) as u32)
 }
 
-/// Registers the verified reflection-grid addresses so live `reflection_quality` changes
-/// under `DARNER_RR=1` switch between half-grid (`low`) and full-grid (`medium`/`high`/`ultra`).
-pub fn register_rr_grid_sites(sites: &[usize]) {
-    let mut guard = RR_GRID_SITES.lock().unwrap_or_else(|e| e.into_inner());
-    guard.clear();
-    guard.extend_from_slice(sites);
-}
-
 fn update_rr_reflection_quality(tier: u32) {
     crate::dlss::set_reflection_quality(tier);
-    let sites = RR_GRID_SITES.lock().unwrap_or_else(|e| e.into_inner());
-    if sites.is_empty() {
-        return;
-    }
-    const HALF_GRID: [u8; 12] = [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0];
-    const FULL_GRID: [u8; 12] = [0; 12];
-    let bytes = if tier == 0 { &HALF_GRID } else { &FULL_GRID };
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
-        for &at in sites.iter() {
-            let mut old = 0u32;
-            // SAFETY: `register_rr_grid_sites` only records verified 12-byte grid fields inside the
-            // mapped title image after `apply_rr_patches` confirmed the exact stock bytes.
-            unsafe {
-                if VirtualProtect(at as *const _, bytes.len(), PAGE_READWRITE, &mut old) != 0 {
-                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
-                    VirtualProtect(at as *const _, bytes.len(), old, &mut old);
-                }
-            }
-        }
-    }
 }
 
 pub(super) fn menu_open() -> bool {

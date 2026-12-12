@@ -277,18 +277,41 @@ fn lower_budget() {
             at.write_volatile(c[1]);
         }
     }
-    // SAFETY: the title's pool budget, as above.
-    unsafe { (t.budget as *mut u64).write_volatile(asked) };
-    BUDGET_FROM.store(from, Relaxed);
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
-    tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
-        own >> 20,
-        asked >> 20,
-        source,
-        mb(0),
-        mb(1)
-    );
+    // The pool's own budget is lowered only when the launch asked for one (or
+    // `DARNER_STREAM_HARD_CAP=1`): the automatic budget lowers the categories alone, so the
+    // fit still thins what is optional, while a load the title needs is never refused past
+    // the pool's own size (refused, it is asked again and again: millions of refusals a
+    // minute and long frames on 8 GB cards). The card's memory stays policed by `cardmem`.
+    if from == BUDGET_ASKED || hard_cap_asked() {
+        // SAFETY: the title's pool budget, as above.
+        unsafe { (t.budget as *mut u64).write_volatile(asked) };
+        BUDGET_FROM.store(from, Relaxed);
+        tracing::info!(
+            "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
+            own >> 20,
+            asked >> 20,
+            source,
+            mb(0),
+            mb(1)
+        );
+    } else {
+        tracing::info!(
+            "streamed memory: the title's pool budget stays {} MB; its category budgets lowered for {} MB ({}), from {} MB to {} MB \
+             (DARNER_STREAM_HARD_CAP=1 lowers the pool's too)",
+            own >> 20,
+            asked >> 20,
+            source,
+            mb(0),
+            mb(1)
+        );
+    }
+}
+
+/// `DARNER_STREAM_HARD_CAP=1`: the automatic budget lowers the pool's own budget too, as
+/// before 2026-12-12 (its loads past it are refused).
+fn hard_cap_asked() -> bool {
+    std::env::var_os("DARNER_STREAM_HARD_CAP").is_some_and(|v| v == "1")
 }
 
 /// The arena `[base, base + len)` was reserved (in place of

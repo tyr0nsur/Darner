@@ -649,6 +649,10 @@ fn asked_of<'a>(recording: Option<&'a str>, workers: Option<&'a str>, most: usiz
     if var == "DARNER_RECORDING_THREADS" && text.trim().eq_ignore_ascii_case("title") {
         return (None, None);
     }
+    // `auto` (as the base's own switch is often written): the most, as unset.
+    if text.trim().eq_ignore_ascii_case("auto") {
+        return ((most > BUILT).then_some(most), None);
+    }
     match text.trim().parse::<usize>() {
         Ok(n) if n == BUILT => (None, None),
         Ok(n) if (BUILT + 1..=most).contains(&n) => (Some(n), None),
@@ -672,6 +676,10 @@ fn recording_threads_go_before_subrender_workers() {
     // The base's own name where Darner's is unset.
     assert_eq!(asked_of(None, Some("6"), 8), (Some(6), None));
     assert_eq!(asked_of(None, Some("title"), 8), (None, Some(("DARNER_SUBRENDER_WORKERS", "title"))));
+    // `auto` is the most, as unset; it was read as a bad count, which kept the title's 5.
+    assert_eq!(asked_of(None, Some("auto"), 8), (Some(8), None));
+    assert_eq!(asked_of(Some(" Auto "), None, 8), (Some(8), None));
+    assert_eq!(asked_of(None, Some("auto"), BUILT), (None, None));
 }
 
 /// Gives the title in the image at `base` the recording threads

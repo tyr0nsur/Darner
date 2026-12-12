@@ -1041,6 +1041,11 @@ pub fn render_phases_hooked() {
     make::render_phases_hooked();
 }
 
+/// Whether the title's render phases are built (`make::render_phases_ready`).
+pub(crate) fn render_phases_ready() -> bool {
+    make::render_phases_ready()
+}
+
 /// Before the host device is made (`blobs::prepare_host`).
 pub(crate) fn prepare_host() {
     blobs::prepare_host();

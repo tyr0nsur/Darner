@@ -477,7 +477,6 @@ fn make_pipelines(dir: &Path, entries: &[pipelines::Entry], made: &pipelines::Ma
             break;
         }
         if todo.len() == before || round == ROUNDS {
-            println!("{} pipelines were not made (their processes ended early); the next preload tries them again", todo.len());
             break;
         }
         println!("{} pipelines were not made (their processes ended early); making them again, round {} of {ROUNDS}", todo.len(), round + 1);
@@ -494,6 +493,11 @@ fn make_pipelines(dir: &Path, entries: &[pipelines::Entry], made: &pipelines::Ma
         at(0.99),
         times.last().copied().unwrap_or(0.0),
         times.iter().sum::<f64>() / 1e3
+    );
+    anyhow::ensure!(
+        todo.is_empty(),
+        "{} pipelines received no worker result; preload is incomplete and the next pass can retry them",
+        todo.len()
     );
     Ok(())
 }
@@ -571,7 +575,8 @@ fn run_child(mut command: Command, count: usize, longest: Duration, mut each: im
     });
     let status = lock(&process).wait();
     if status.as_ref().is_ok_and(|s| s.success()) {
-        return (count, None, None);
+        let incomplete = (made != count).then(|| format!("exited successfully after answering {made} of {count} pipelines"));
+        return (made, incomplete, None);
     }
     let why = if hung.load(Ordering::Relaxed) {
         format!("hung for {} s", longest.as_secs())
@@ -730,6 +735,28 @@ mod tests {
         assert!(why.is_some());
         assert_eq!(at, Some(6));
         assert_eq!(after(&[6], why.is_some(), at), After::Blame(0));
+    }
+
+    #[test]
+    fn a_successful_exit_without_every_answer_leaves_work_to_retry() {
+        #[cfg(windows)]
+        let command = {
+            let mut c = Command::new("cmd");
+            c.args(["/d", "/c", "echo made 4 12.5 0"]);
+            c
+        };
+        #[cfg(not(windows))]
+        let command = {
+            let mut c = Command::new("sh");
+            c.args(["-c", "echo made 4 12.5 0"]);
+            c
+        };
+        let mut seen = Vec::new();
+        let (made, why, at) = run_child(command, 2, Duration::from_secs(5), |n, _, _| seen.push(n));
+        assert_eq!(seen, [4]);
+        assert_eq!(made, 1);
+        assert!(why.as_deref().is_some_and(|s| s.contains("1 of 2")));
+        assert_eq!(after(&[5], why.is_some(), at), After::Again);
     }
 
     #[test]

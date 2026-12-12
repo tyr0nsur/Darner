@@ -272,6 +272,10 @@ fn taken() -> u64 {
     }
 }
 
+fn should_raise_reset_request(request: usize, taken: u64, asked: u64, phases_ready: bool) -> bool {
+    phases_ready && request != 0 && taken != NOT_TAKEN && taken != asked
+}
+
 /// The title's render thread begins a frame: while what is asked is not
 /// what the title was answered with, its request for the frame reset is
 /// raised, here and on this thread so that the frame's end finds it at its
@@ -280,7 +284,7 @@ fn taken() -> u64 {
 pub fn render_frame_begins() {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
+    if should_raise_reset_request(request, taken, asked_for(), crate::pipeline::render_phases_ready()) {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
@@ -952,6 +956,19 @@ fn preset() -> u32 {
         );
         PRESET_M
     })
+}
+
+/// The Ray Reconstruction preset asked (`DARNER_RR_PRESET`: a letter or the number), else
+/// NGX's default (0). A value NGX does not have is said and the default asked.
+fn rr_preset() -> u32 {
+    let value = std::env::var("DARNER_RR_PRESET").ok();
+    match value.as_deref().map(str::trim) {
+        None | Some("") => 0,
+        Some(v) => parse_preset(Some(v)).unwrap_or_else(|v| {
+            tracing::warn!("DARNER_RR_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): its default is asked");
+            0
+        }),
+    }
 }
 
 /// `DARNER_DLSS_PRESET`'s value as NGX's preset number: `A`..`O` are 1..15,
@@ -1696,7 +1713,23 @@ fn make_rr_feature(
     // `NVSDK_NGX_DLSS_Denoise_Mode_DLUnified = 1`, `NVSDK_NGX_DLSS_Roughness_Mode_Packed = 1` / `Unpacked = 0`.
     map.set_i32(c"DLSS.Denoise.Mode", 1);
     map.set_u32(c"DLSS.Roughness.Mode", u32::from(roughness_packed));
-    // `NVSDK_NGX_RayReconstruction_Hint_Render_Preset_Default = 0`.
+    // `NVSDK_NGX_RayReconstruction_Hint_Render_Preset_Default = 0`, or the one `DARNER_RR_PRESET` asks.
+    // Which model NGX makes it from: the model folder's, else the driver's own (often older).
+    match model_folder().map(|f| std::path::Path::new(&f).join(crate::fetched::DLSSD_MODEL)).filter(|p| p.is_file()) {
+        Some(file) => {
+            let version = std::fs::read(&file).ok().and_then(|b| crate::dlssfg::file_version(&b));
+            tracing::info!(
+                version = %version.map_or_else(|| "unknown".to_owned(), |v| format!("{}.{}.{}.{}", v[0], v[1], v[2], v[3])),
+                "DLSS Ray Reconstruction: nvngx_dlssd.dll from the model folder"
+            );
+        }
+        None => tracing::warn!(
+            "DLSS Ray Reconstruction: no nvngx_dlssd.dll in the model folder, so NGX uses the driver's own copy \
+             (`darner get-dlss` fetches the current one)"
+        ),
+    }
+    let preset = rr_preset();
+    tracing::info!(preset = %if preset == 0 { "default".to_owned() } else { preset_name(preset) }, "DLSS Ray Reconstruction: preset asked (DARNER_RR_PRESET)");
     for hint in [
         c"RayReconstruction.Hint.Render.Preset.DLAA",
         c"RayReconstruction.Hint.Render.Preset.Quality",
@@ -1705,7 +1738,7 @@ fn make_rr_feature(
         c"RayReconstruction.Hint.Render.Preset.UltraPerformance",
         c"RayReconstruction.Hint.Render.Preset.UltraQuality",
     ] {
-        map.set_u32(hint, 0);
+        map.set_u32(hint, preset);
     }
     let mut handle = std::ptr::null_mut();
     let memory = |when| {
@@ -2411,6 +2444,16 @@ mod tests {
         assert_eq!(parse_preset(Some("99")), Err("99"));
         assert_eq!(parse_preset(Some("-1")), Err("-1"));
         assert_eq!(parse_preset(Some("1.5")), Err("1.5"));
+    }
+
+    #[test]
+    fn reset_request_waits_for_render_phases() {
+        use super::{NOT_TAKEN, should_raise_reset_request};
+        assert!(!should_raise_reset_request(0x1000, 1, 2, false));
+        assert!(!should_raise_reset_request(0, 1, 2, true));
+        assert!(!should_raise_reset_request(0x1000, NOT_TAKEN, 2, true));
+        assert!(!should_raise_reset_request(0x1000, 2, 2, true));
+        assert!(should_raise_reset_request(0x1000, 1, 2, true));
     }
 }
 
