@@ -223,8 +223,8 @@ void weight_norm(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dt
         }
         return;
     }
-    // Mirror / smooth-clearcoat pixels (bit 27) are traced at 1.00 spp in 03e3e26783a5799b.
-    float rate_scale = (word0 & 0x08000000u) != 0u ? 1.0 : inv_rate;
+    // All opaque pixels (including bit-27 clearcoat/smooth surfaces) share the tier's sub-sampling rate.
+    float rate_scale = inv_rate;
     if (!valid_params) {
         if (rate_scale != 1.0) {
             float3 rgb = samples[dtid.xy].rgb;

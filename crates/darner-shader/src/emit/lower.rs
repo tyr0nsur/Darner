@@ -12986,11 +12986,11 @@ impl<'a> Lower<'a> {
             }
             _ => return Err(inst.name()),
         };
-        // With DARNER_RR=1, replace the title's irregular adaptive ray budget on opaque (layer 0)
-        // and glass (layer 1) with isotropic 2x2 block-stratified sub-sampling (uniform S_4
-        // permutation per 2x2 block, refreshed every 4-frame cycle) driven by
-        // `REFLECTION_KEEP_MASK` (bits 0..3 opaque count 1..=4, bits 4..7 glass count 1..=4; 0
-        // leaves the title's budget intact, including for water on layer 2).
+        // With DARNER_RR=1, replace the title's irregular adaptive ray budget on opaque (layer 0),
+        // glass (layer 1), and water (layer 2) with isotropic 2x2 block-stratified sub-sampling
+        // (uniform S_4 permutation per 2x2 block, refreshed every 4-frame cycle) driven by
+        // `REFLECTION_KEEP_MASK` (bits 0..=2 opaque count 1..=4, bits 4..=6 glass count 1..=4,
+        // bits 8..=10 water count 1..=4; 0 leaves the title's budget intact).
         let r = if self.ray_budget_mask
             && inst.machine.offset == 0x0a4c
             && inst.name() == "v_cmpx_ne_u32"
@@ -13001,12 +13001,10 @@ impl<'a> Lower<'a> {
             let layer = native(0x0038).and_then(|i| i.read(Reg::S(6))).ok_or("reflection layer")?;
             let px = native(0x019c).and_then(|i| i.read(Reg::V(2))).ok_or("reflection pixel X")?;
             let py = native(0x01a0).and_then(|i| i.read(Reg::V(3))).ok_or("reflection pixel Y")?;
-            let ray_word = native(0x0484).and_then(|i| i.read(Reg::V(4))).ok_or("reflection ray word")?;
-            let (layer, px, py, ray_word) = (
+            let (layer, px, py) = (
                 self.i32_of(layer)?,
                 self.i32_of(px)?,
                 self.i32_of(py)?,
-                self.i32_of(ray_word)?,
             );
             let frame = self.host_word(RootType::Other(super::USER_REFLECTION_FRAME), 0, 0);
             let keep_mask = self.host_word(
@@ -13022,23 +13020,21 @@ impl<'a> Lower<'a> {
             let four = m.i32(4);
             let six = m.i32(6);
             let seven = m.i32(7);
+            let eight = m.i32(8);
             let fifteen = m.i32(15);
             let sixteen = m.i32(16);
-            let mirror_bit = m.i32(0x0800_0000);
             let is_opaque = m.cmp(c, pred::EQ, layer, zero);
             let is_glass = m.cmp(c, pred::EQ, layer, one);
+            let is_water = m.cmp(c, pred::EQ, layer, two);
             let opaque_count = m.bin(c, Bin::And, keep_mask, seven);
             let glass_shifted = m.bin(c, Bin::LShr, keep_mask, four);
             let glass_count = m.bin(c, Bin::And, glass_shifted, seven);
-            let count = m.select(c, is_glass, glass_count, zero);
+            let water_shifted = m.bin(c, Bin::LShr, keep_mask, eight);
+            let water_count = m.bin(c, Bin::And, water_shifted, seven);
+            let count = m.select(c, is_water, water_count, zero);
+            let count = m.select(c, is_glass, glass_count, count);
             let count = m.select(c, is_opaque, opaque_count, count);
             let override_active = m.cmp(c, pred::NE, count, zero);
-            // Mirror / smooth-clearcoat opaque pixels (bit 27 set by the prepass when roughness^2
-            // is below the mirror threshold) are kept at 1.00 spp so DLSS RR's unblurred mirror
-            // branch never sees sparse holes (matching energy.rs's rate_scale == 1.0 on bit 27).
-            let mirror_masked = m.bin(c, Bin::And, ray_word, mirror_bit);
-            let is_mirror = m.cmp(c, pred::NE, mirror_masked, zero);
-            let keep_mirror = m.bin(c, Bin::And, is_opaque, is_mirror);
             // Isotropic 2x2 block-stratified sub-sampling: draw a uniform permutation in S_4
             // (all 24 orderings of the 2x2 pixels, equally split across horizontal, vertical, and
             // diagonal pairings so 0.50 spp has no checkerboard bias), refreshed every 4-frame
@@ -13097,8 +13093,7 @@ impl<'a> Lower<'a> {
             let f_step = m.bin(c, Bin::Mul, frame, count);
             let slot_raw = m.bin(c, Bin::Sub, quarter, f_step);
             let slot = m.bin(c, Bin::And, slot_raw, three);
-            let subsampled = m.cmp(c, pred::IULT, slot, count);
-            let traced = m.bin(c, Bin::Or, subsampled, keep_mirror);
+            let traced = m.cmp(c, pred::IULT, slot, count);
             m.select(c, override_active, traced, r)
         } else {
             r

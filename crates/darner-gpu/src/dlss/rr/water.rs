@@ -123,8 +123,37 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     uint hw, hh;
     water_hit_in.GetDimensions(hw, hh);
-    uint2 hit_pos = (hw == width && hh == height) ? id.xy : (id.xy >> 1);
-    float distance = water_hit_in[hit_pos].x;
+    int2 grid = int2(hw, hh);
+    int2 center = (hw == width && hh == height) ? int2(id.xy) : int2(id.xy >> 1);
+    float distance = water_hit_in[center].x;
+    if (distance == 0.0 && hw == width && hh == height) {
+        const int2 offsets[8] = {
+            int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1),
+            int2(-1, -1), int2(1, -1), int2(-1, 1), int2(1, 1)
+        };
+        float best_sep = 16.0;
+        [unroll]
+        for (uint i = 0u; i < 8u; ++i) {
+            int2 sp = center + offsets[i];
+            if (any(sp < 0) || any(sp >= grid)) {
+                continue;
+            }
+            float d = water_hit_in[sp].x;
+            if (d == 0.0 || !isfinite(d)) {
+                continue;
+            }
+            float4 nw = water_in[sp];
+            uint nmask = (uint)round(saturate(nw.a) * 255.0) & 63;
+            if (!any(nw.rgb) || nmask == 0) {
+                continue;
+            }
+            float sep = dot(float2(offsets[i]), float2(offsets[i]));
+            if (sep < best_sep) {
+                distance = d;
+                best_sep = sep;
+            }
+        }
+    }
     specular_out[id.xy] = float4(EnvBRDFApprox2(0.02, roughness * roughness, n_dot_v), 1.0);
     normals_out[id.xy] = float4(n, roughness);
     hit_out[id.xy] = distance < 0.0 ? 65504.0 : (distance > 0.0 ? distance : 0.0);

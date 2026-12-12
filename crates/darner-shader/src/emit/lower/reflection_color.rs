@@ -36,7 +36,7 @@ const OPAQUE: Resolve = Resolve { input: 48, outputs: [120, 136], owner: None, f
 /// leaves 0 on the full grid, so three of four pixels take a random texel within 1.5 texels
 /// instead of their own. With `DARNER_RR=1` each pixel with a ray stores that ray's sample.
 /// A texel with bit 29 keeps the resolve's fill (water reflection temporal resolve 0x02b8..0x02f4).
-const WATER: Resolve = Resolve { input: 72, outputs: [80, 88], owner: Some(40), filled: 1 << 29, sparse_shift: None, extent: crate::emit::WATER_RESOLVE_EXTENT };
+const WATER: Resolve = Resolve { input: 72, outputs: [80, 88], owner: Some(40), filled: 0, sparse_shift: Some(8), extent: crate::emit::WATER_RESOLVE_EXTENT };
 /// The alpha resolve (glass) has the water resolve's table layout. With fixed-rate sub-sampling
 /// (`sparse_shift: Some(4)`), bit-29 culled pixels store raw zero instead of a neighbour copy and
 /// traced pixels are scaled by `4 / count` so mean glass reflection energy stays unbiased.
