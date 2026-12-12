@@ -955,7 +955,7 @@
         "setting.people_texture_limit.label": "行人紋理上限",
         "setting.pom_quality.about": "視差遮蔽貼圖品質。",
         "setting.pom_quality.label": "視差遮蔽品質",
-        "setting.reflection_quality.about": "反射品質。",
+        "setting.reflection_quality.about": "反射品質。開啟光線重建時，每幀追蹤反射光線的像素比例：低 四分之一，中 一半（預設），高 四分之三，極高 全部。越高越乾淨，越低越快。",
         "setting.reflection_quality.label": "反射品質",
         "setting.reflex.about": "驅動程式盡量延遲每幀遊戲邏輯以降低控制器延遲；增強模式還會鎖定顯示卡高頻。僅限 NVIDIA 顯示卡。",
         "setting.reflex.label": "NVIDIA Reflex",
