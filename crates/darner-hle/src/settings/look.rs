@@ -475,7 +475,9 @@ fn tabs(s: &State) -> Vec<Tab> {
                             if k == "*console" {
                                 return Some(Item::Console);
                             }
-                            let o = find(k).filter(|&o| s.opts[o].def.page == Page::Picture)?;
+                            // Tested options, and an untested one a section names (it then
+                            // leaves the untested group).
+                            let o = find(k).filter(|&o| matches!(s.opts[o].def.page, Page::Picture | Page::Untested))?;
                             placed[o] = true;
                             Some(Item::Opt(o))
                         })
@@ -495,7 +497,7 @@ fn tabs(s: &State) -> Vec<Tab> {
     }
     let mut untested: Vec<Vec<Item>> = vec![Vec::new(); UNTESTED_TABS.len()];
     for (o, opt) in s.opts.iter().enumerate() {
-        if opt.def.page == Page::Untested {
+        if opt.def.page == Page::Untested && !placed[o] {
             untested[untested_tab(opt.def.key)].push(Item::Opt(o));
         }
     }
@@ -2318,6 +2320,16 @@ mod tests {
             .map(|o| o.key)
             .collect();
         assert!(missing.is_empty(), "not in any tab: {missing:?}");
+    }
+
+    /// A title setting the layout names exists, tested or untested (an untested one named here
+    /// is drawn in its section, not in the untested group).
+    #[test]
+    fn every_named_title_setting_exists() {
+        let keys = layout_keys();
+        assert!(keys.contains(&"reflection_quality"));
+        let rq = darner_game::settings::SETTINGS.iter().find(|o| o.key == "reflection_quality").expect("reflection_quality");
+        assert!(matches!(rq.page, Page::Picture | Page::Untested));
     }
 
     /// Every start row (Darner's rows and the base's) is shown in a tab.
