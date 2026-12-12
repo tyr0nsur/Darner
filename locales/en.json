@@ -953,7 +953,7 @@
         "setting.people_texture_limit.label": "People texture limit",
         "setting.pom_quality.about": "Quality of parallax occlusion mapping.",
         "setting.pom_quality.label": "Parallax occlusion quality",
-        "setting.reflection_quality.about": "Quality of reflections.",
+        "setting.reflection_quality.about": "Quality of reflections. With Ray Reconstruction on, the share of pixels that trace a reflection ray each frame: low a quarter, medium half (default), high three quarters, ultra all. Higher is cleaner, lower is faster.",
         "setting.reflection_quality.label": "Reflection quality",
         "setting.reflex.about": "The driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. Boost also holds the card at its highest clock. NVIDIA cards.",
         "setting.reflex.label": "NVIDIA Reflex",

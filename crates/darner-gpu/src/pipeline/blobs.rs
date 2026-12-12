@@ -544,17 +544,33 @@ fn note_in_play(from_blob: bool, driver: Duration) {
 /// What [`read`] found for a pipeline.
 enum Found {
     /// The host's blob.
-    Blob(Arc<[u8]>),
+    Blob(BlobData),
     /// No entry.
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
     Damaged,
 }
 
+// Retain the validated file until the driver returns, avoiding a second
+// allocation and copy of the entire payload on every disk hit.
+enum BlobData {
+    Pending(Arc<[u8]>),
+    File(Vec<u8>),
+}
+
+impl BlobData {
+    fn payload(&self) -> &[u8] {
+        match self {
+            Self::Pending(data) => data,
+            Self::File(bytes) => &bytes[HEADER..],
+        }
+    }
+}
+
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(store: &Store, name: &str) -> Found {
     if let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
-        return Found::Blob(blob.clone());
+        return Found::Blob(BlobData::Pending(blob.clone()));
     }
     let Some(dir) = &store.entries else { return Found::Absent };
     let _zone = darner_tracy::zone!("pipeline blob: read");
@@ -568,7 +584,7 @@ fn read(store: &Store, name: &str) -> Found {
                 && &bytes[..8] == TAG
                 && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
                 && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
-            if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
+            if whole { Found::Blob(BlobData::File(bytes)) } else { Found::Damaged }
         }
     };
     COUNTS.read.add(began.elapsed());
@@ -706,11 +722,12 @@ fn pipeline_in<T>(
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
-        Found::Blob(blob) => {
+        Found::Blob(data) => {
+            let blob = data.payload();
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
-                create(Some(&blob))
+                create(Some(blob))
             };
             match made {
                 Ok(pso) => {

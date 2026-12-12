@@ -315,7 +315,7 @@ fn holds(layout: u32, access: u32) -> bool {
 pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (Vec<Texture>, Vec<Texture>) {
     let mut there = Vec::new();
     let mut back = Vec::new();
-    for (sub, layout) in texture.layouts() {
+    for (sub, layout) in texture.layout_snapshot() {
         if holds(layout, access) {
             continue;
         }
@@ -372,6 +372,12 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
 
 /// One `Barrier` call of the texture barriers `barriers` into `list`, a
 /// list of the layer's own (nothing for none).
+pub(crate) fn record_known(list: &ID3D12GraphicsCommandList7, barriers: &[Texture]) {
+    if !barriers.is_empty() {
+        record(list, &[], barriers);
+    }
+}
+
 pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Texture]) {
     if barriers.is_empty() {
         return;

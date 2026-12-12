@@ -1292,7 +1292,9 @@ impl HostHeap {
     /// last call.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
         let mut changed = self.changed.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *changed).into_iter().collect()
+        let pending = std::mem::take(&mut *changed);
+        drop(changed);
+        pending.into_iter().collect()
     }
 
     /// Whether title slot `index` is among those the next

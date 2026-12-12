@@ -462,24 +462,32 @@ fn constants(render: [u32; 2], view: Option<super::View>, hit: bool) -> [u32; 20
 /// has run; the inputs are in a state a compute shader reads.
 unsafe fn encode(list: &ID3D12GraphicsCommandList, made: &Made, slice: &super::DescriptorSlice, outputs: &[ID3D12Resource; 4], constants: &[u32; 20], hit: Option<&HitInputs>) {
     let rest = D3D12_RESOURCE_STATES(STATE as i32);
-    let to = |from, to| outputs.iter().map(|t| crate::host::transition(t, from, to)).collect::<Vec<_>>();
+    let to = |from, to| outputs.each_ref().map(|t| crate::host::transition(t, from, to));
     // SAFETY: as the caller promises.
     unsafe {
         let common = D3D12_RESOURCE_STATE_COMMON;
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        let before = to(rest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         if let Some(hit) = hit {
-            list.ResourceBarrier(&hit.stamp.each_ref().map(|buffer| crate::host::transition(buffer, common, read)));
+            let [a, b] = hit.stamp.each_ref().map(|buffer| crate::host::transition(buffer, common, read));
+            let [c, d, e, f] = before;
+            list.ResourceBarrier(&[a, b, c, d, e, f]);
+        } else {
+            list.ResourceBarrier(&before);
         }
-        list.ResourceBarrier(&to(rest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
         list.SetDescriptorHeaps(&[Some(slice.heap.clone())]);
         list.SetComputeRootSignature(&made.root);
         list.SetPipelineState(&made.pso);
         list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
         list.SetComputeRootDescriptorTable(1, slice.gpu_handle());
         list.Dispatch(constants[0].div_ceil(GROUP), constants[1].div_ceil(GROUP), 1);
-        list.ResourceBarrier(&to(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, rest));
+        let after = to(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, rest);
         if let Some(hit) = hit {
-            list.ResourceBarrier(&hit.stamp.each_ref().map(|buffer| crate::host::transition(buffer, read, common)));
+            let [a, b, c, d] = after;
+            let [e, f] = hit.stamp.each_ref().map(|buffer| crate::host::transition(buffer, read, common));
+            list.ResourceBarrier(&[a, b, c, d, e, f]);
+        } else {
+            list.ResourceBarrier(&after);
         }
     }
 }
@@ -508,13 +516,9 @@ pub(super) fn record(
     // process and the textures are kept below; `super::gather` moved inputs to shader-resource state.
     unsafe { encode(&host.list, made, &slice, &outputs, &constants, hit) };
     if let Some(hit) = hit {
-        for buffer in &hit.stamp {
-            host.keep(buffer);
-        }
+        host.keep_resources(&hit.stamp);
     }
-    for texture in &outputs {
-        host.keep(texture);
-    }
+    host.keep_resources(&outputs);
     Ok(outputs)
 }
 

@@ -535,7 +535,8 @@ fn references(s: &[u8], paired: bool) -> (usize, usize) {
 
 /// Two 4-bit symbols, the first on the even bits.
 fn interleave(a: u8, b: u8) -> u8 {
-    let spread = |v: u8| (0..4).fold(0, |acc, k| acc | (v >> k & 1) << (2 * k));
+    const SPREAD: [u8; 16] = [0, 1, 4, 5, 16, 17, 20, 21, 64, 65, 68, 69, 80, 81, 84, 85];
+    let spread = |v: u8| SPREAD[usize::from(v & 15)];
     spread(a) | spread(b) << 1
 }
 
@@ -585,7 +586,15 @@ fn plain<'a>(
     residual: impl Fn(&[u8]) -> Plain,
     pack: fn(&Plain, &mut [u8]),
 ) -> Result<(), Error> {
-    let mut history = vec![Plain::default(); HISTORY];
+    // One bounded ring per decoding thread. pick() reads only earlier
+    // records in this stream (back references are at most 255 blocks).
+    thread_local! {
+        static PLAIN_RING: std::cell::Cell<Vec<Plain>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+    let mut history = PLAIN_RING.take();
+    if history.is_empty() {
+        history.resize(HISTORY, Plain::default());
+    }
     let zero = Plain::default();
     for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, w.paired);
@@ -601,6 +610,7 @@ fn plain<'a>(
         history[i % HISTORY] = v;
         pack(&v, block);
     }
+    PLAIN_RING.set(history);
     Ok(())
 }
 
@@ -813,7 +823,15 @@ fn bc7<'a>(
     out: impl Iterator<Item = &'a mut [u8]>,
     t: &Tables,
 ) -> Result<(), Error> {
-    let mut history = vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
+    // One bounded ring per decoding thread. pick() reads only earlier
+    // records in this stream (back references are at most 255 blocks).
+    thread_local! {
+        static BC7_RING: std::cell::Cell<Vec<(Bc7Ep, Bc7Ix)>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+    let mut history = BC7_RING.take();
+    if history.is_empty() {
+        history.resize(HISTORY, (Bc7Ep::default(), Bc7Ix::default()));
+    }
     let zero = (Bc7Ep::default(), Bc7Ix::default());
     for (i, (s, block)) in records.zip(out).enumerate() {
         let (ep_ref, ix_ref) = references(s, true);
@@ -895,6 +913,7 @@ fn bc7<'a>(
         history[i % HISTORY] = (ep, ix);
         bc7_pack(&ep, &ix, prec, block);
     }
+    BC7_RING.set(history);
     Ok(())
 }
 
@@ -1113,7 +1132,15 @@ fn bc6<'a>(
     out: impl Iterator<Item = &'a mut [u8]>,
     dictionary: &[(Bc6Ep, Bc6Ix)],
 ) -> Result<(), Error> {
-    let mut history = vec![(Bc6Ep::default(), Bc6Ix::default()); HISTORY];
+    // One bounded ring per decoding thread. pick() reads only earlier
+    // records in this stream (back references are at most 255 blocks).
+    thread_local! {
+        static BC6_RING: std::cell::Cell<Vec<(Bc6Ep, Bc6Ix)>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+    let mut history = BC6_RING.take();
+    if history.is_empty() {
+        history.resize(HISTORY, (Bc6Ep::default(), Bc6Ix::default()));
+    }
     let zero = (
         Bc6Ep::default(),
         Bc6Ix {
@@ -1209,6 +1236,7 @@ fn bc6<'a>(
         }
         block.copy_from_slice(&w.v.to_le_bytes());
     }
+    BC6_RING.set(history);
     Ok(())
 }
 
@@ -1233,6 +1261,16 @@ mod tests {
                 assert_eq!(ix.ix[0][0], widths, "entry {k}");
             }
             assert_eq!(ix.ix.as_flattened()[1..], was.ix.as_flattened()[..31], "entry {k}");
+        }
+    }
+
+    #[test]
+    fn spread_preserves_all_symbol_pairs() {
+        for a in 0..=u8::MAX {
+            for b in 0..=u8::MAX {
+                let spread = |v: u8| (0..4).fold(0, |acc, k| acc | (v >> k & 1) << (2 * k));
+                assert_eq!(interleave(a, b), spread(a) | spread(b) << 1);
+            }
         }
     }
 

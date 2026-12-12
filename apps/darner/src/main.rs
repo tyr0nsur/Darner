@@ -271,7 +271,23 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
     }
 }
 
+// Windows termination may bypass LLVM's normal exit handler. Dump once
+// during training. The normal release does not link the profiler.
+#[cfg(darner_profile_train)]
+fn training_snapshot() -> Result<()> {
+    unsafe extern "C" {
+        fn __llvm_profile_dump() -> i32;
+    }
+    // SAFETY: compiler-rt supplies this function in profile-generate builds.
+    anyhow::ensure!(unsafe { __llvm_profile_dump() } == 0, "LLVM profile write failed");
+    Ok(())
+}
+
 fn main() -> Result<()> {
+    #[cfg(darner_profile_train)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--profile-self-test")) {
+        return training_snapshot();
+    }
     // Started with nothing after its name (a double click): the game (`bare_start`).
     let given: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let bare = starts_bare(&given);
@@ -337,6 +353,16 @@ fn start(args: Vec<std::ffi::OsString>, bare: bool) -> Result<()> {
     darner_tracy::thread_name("darner-main");
     darner_tracy::wait_for_profiler();
     let cli = Cli::parse_from(args);
+    #[cfg(darner_profile_train)]
+    if is_run {
+        std::thread::Builder::new().name("darner-profile".into()).spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(180));
+            match training_snapshot() {
+                Ok(()) => println!("Darner training profile saved"),
+                Err(e) => eprintln!("Darner profile error {e}"),
+            }
+        })?;
+    }
     darner_core::i18n::initialize(cli.lang.as_deref());
     match cli.command {
         Command::Inspect {

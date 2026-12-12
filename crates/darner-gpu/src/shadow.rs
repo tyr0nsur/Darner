@@ -869,10 +869,9 @@ fn pooled(n: usize) -> Vec<u8> {
         .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
         .min_by_key(|(_, v)| v.capacity())
         .map(|(i, _)| i);
-    let mut v = match fit {
-        Some(i) => pool.swap_remove(i),
-        None => Vec::with_capacity(n),
-    };
+    let reused = fit.map(|i| pool.swap_remove(i));
+    drop(pool);
+    let mut v = reused.unwrap_or_else(|| Vec::with_capacity(n));
     v.clear();
     v
 }
@@ -976,7 +975,7 @@ type Job = Box<dyn FnOnce() + Send>;
 /// Threads kept for [`wide`]: what they are to do, a batch to each call
 /// of it, and the word that there is something.
 struct Workers {
-    jobs: Mutex<Vec<WideBatch>>,
+    jobs: Mutex<std::collections::VecDeque<WideBatch>>,
     more: std::sync::Condvar,
 }
 
@@ -1012,18 +1011,39 @@ pub(crate) fn wide_stats() -> [u64; 7] {
 }
 
 /// The next job: the first batch's; empty batches are let go.
-fn next_job(batches: &mut Vec<WideBatch>) -> Option<Job> {
-    let pick = batches.iter().position(|b| !b.jobs.is_empty())?;
-    let job = batches[pick].jobs.pop_front();
-    batches.retain(|b| !b.jobs.is_empty());
+fn next_job(batches: &mut std::collections::VecDeque<WideBatch>) -> Option<Job> {
+    // Only nonempty batches are published. Only the front can become empty.
+    let batch = batches.front_mut()?;
+    let job = batch.jobs.pop_front();
+    if batch.jobs.is_empty() {
+        batches.pop_front();
+    }
     job
+}
+
+#[test]
+fn wide_batches_preserve_fifo_across_submitters() {
+    let mut queue = std::collections::VecDeque::new();
+    let (send, recv) = std::sync::mpsc::channel();
+    for id in 0..4 {
+        let jobs = (0..3).map(|i| {
+            let send = send.clone();
+            Box::new(move || send.send((id, i)).unwrap()) as Job
+        }).collect();
+        queue.push_back(WideBatch { id, jobs });
+    }
+    while let Some(job) = next_job(&mut queue) {
+        job();
+    }
+    assert!(queue.is_empty());
+    assert!(recv.try_iter().eq((0..4).flat_map(|id| (0..3).map(move |i| (id, i)))));
 }
 
 fn workers() -> &'static Workers {
     static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
     let workers = WORKERS.get_or_init(|| Workers {
-        jobs: Mutex::new(Vec::new()),
+        jobs: Mutex::new(std::collections::VecDeque::new()),
         more: std::sync::Condvar::new(),
     });
     STARTED.call_once(|| {
@@ -1069,7 +1089,6 @@ fn wide(jobs: Vec<Job>) {
     let workers = workers();
     let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
     {
-        let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let jobs = jobs
             .into_iter()
             .map(|job| {
@@ -1079,19 +1098,21 @@ fn wide(jobs: Vec<Job>) {
                     let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
                     *n -= 1;
                     if *n == 0 {
-                        left.1.notify_all();
+                        drop(n);
+                        left.1.notify_one();
                     }
                 }) as Job
             })
             .collect();
-        queue.push(WideBatch { id, jobs });
+        let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        queue.push_back(WideBatch { id, jobs });
     }
     workers.more.notify_all();
     loop {
         let job = {
             let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
             // Whatever is at the head of the line.
-            let foreign = queue.iter().position(|b| !b.jobs.is_empty()).is_some_and(|i| queue[i].id != id);
+            let foreign = queue.front().is_some_and(|batch| batch.id != id);
             let job = next_job(&mut queue);
             if foreign && job.is_some() {
                 WIDE_POOL[6].fetch_add(1, Ordering::Relaxed);
@@ -1479,56 +1500,64 @@ unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     use std::arch::x86_64::{__m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
 
     let n = now.len().min(was.len());
-    let now_ptr = now.as_ptr();
-    let was_ptr = was.as_ptr();
+    // Each set bit marks a byte that changed. XOR adjacent bits to find
+    // boundaries, carrying the open run across vectors and into the tail.
     let mut runs = Vec::new();
+    let mut start = None;
     let mut i = 0;
-    while i < n {
-        // Skip equal bytes 32 at a time using AVX2 unaligned loads.
-        while i + 32 <= n {
-            // SAFETY: i + 32 <= n <= now.len(), was.len(), and _mm256_loadu_si256
-            // permits arbitrary byte alignment.
-            let eq = unsafe {
-                let a = _mm256_loadu_si256(now_ptr.add(i) as *const __m256i);
-                let b = _mm256_loadu_si256(was_ptr.add(i) as *const __m256i);
-                _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32
+    while i + 32 <= n {
+        // Fast forward uniform stretches without decoding individual masks.
+        while i % 128 == 0 && i + 128 <= n {
+            // SAFETY: all four unaligned loads per slice are within the window.
+            let uniform = unsafe {
+                use std::arch::x86_64::{_mm256_and_si256, _mm256_or_si256};
+                let eq = |offset| {
+                    let a = _mm256_loadu_si256(now.as_ptr().add(i + offset).cast::<__m256i>());
+                    let b = _mm256_loadu_si256(was.as_ptr().add(i + offset).cast::<__m256i>());
+                    _mm256_cmpeq_epi8(a, b)
+                };
+                let (a, b, c, d) = (eq(0usize), eq(32), eq(64), eq(96));
+                if start.is_none() {
+                    _mm256_movemask_epi8(_mm256_and_si256(_mm256_and_si256(a, b), _mm256_and_si256(c, d))) == -1
+                } else {
+                    _mm256_movemask_epi8(_mm256_or_si256(_mm256_or_si256(a, b), _mm256_or_si256(c, d))) == 0
+                }
             };
-            if eq == u32::MAX {
-                i += 32;
-            } else {
-                i += (!eq).trailing_zeros() as usize;
+            if !uniform {
                 break;
             }
+            i += 128;
         }
-        while i + 8 <= n && now[i..i + 8] == was[i..i + 8] {
-            i += 8;
-        }
-        while i < n && now[i] == was[i] {
-            i += 1;
-        }
-        if i >= n {
+        if i + 32 > n {
             break;
         }
-        let first = i;
-        // Skip differing bytes 32 at a time using AVX2 unaligned loads.
-        while i + 32 <= n {
-            // SAFETY: i + 32 <= n <= now.len(), was.len().
-            let eq = unsafe {
-                let a = _mm256_loadu_si256(now_ptr.add(i) as *const __m256i);
-                let b = _mm256_loadu_si256(was_ptr.add(i) as *const __m256i);
-                _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32
-            };
-            if eq == 0 {
-                i += 32;
+        // SAFETY: both slices contain the complete unaligned 32-byte window.
+        let diff = unsafe {
+            let a = _mm256_loadu_si256(now.as_ptr().add(i).cast::<__m256i>());
+            let b = _mm256_loadu_si256(was.as_ptr().add(i).cast::<__m256i>());
+            !_mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32
+        };
+        let mut edges = diff ^ ((diff << 1) | u32::from(start.is_some()));
+        while edges != 0 {
+            let at = i + edges.trailing_zeros() as usize;
+            if let Some(first) = start.take() {
+                runs.push((first, at - first));
             } else {
-                i += eq.trailing_zeros() as usize;
-                break;
+                start = Some(at);
             }
+            edges &= edges - 1;
         }
-        while i < n && now[i] != was[i] {
-            i += 1;
+        i += 32;
+    }
+    for at in i..n {
+        if now[at] != was[at] {
+            start.get_or_insert(at);
+        } else if let Some(first) = start.take() {
+            runs.push((first, at - first));
         }
-        runs.push((first, i - first));
+    }
+    if let Some(first) = start {
+        runs.push((first, n - first));
     }
     runs
 }
@@ -2989,11 +3018,16 @@ impl Shadow {
                         return true;
                     }
                     *runs_left -= runs.len();
+                    let mut merged_bytes = 0;
+                    let merged_runs = runs.len();
                     for (r, m) in runs {
                         held[r..r + m].copy_from_slice(&title[r..r + m]);
                         self.card_changed(at + r, at + r + m);
-                        MERGED[1].fetch_add(1, Ordering::Relaxed);
-                        MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                        merged_bytes += m;
+                    }
+                    if merged_runs != 0 {
+                        MERGED[1].fetch_add(merged_runs as u64, Ordering::Relaxed);
+                        MERGED[2].fetch_add(merged_bytes as u64, Ordering::Relaxed);
                     }
                 } else {
                     let Some(snapshot) = before.as_mut() else {
@@ -3004,14 +3038,20 @@ impl Shadow {
                     // bytes at the copy's offsets (`writing`), and these
                     // are in a declared range.
                     let held = unsafe { std::slice::from_raw_parts_mut(snapshot.as_mut_ptr().add(at), n) };
-                    for (r, m) in changed_runs(title, held) {
+                    let runs = changed_runs(title, held);
+                    let merged_runs = runs.len();
+                    let mut merged_bytes = 0;
+                    for (r, m) in runs {
                         // SAFETY: inside the copy's mapping. The card may be
                         // writing the copy beside these bytes; they are
                         // written here and nothing around them.
                         unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(r), self.data.add(at + r), m) };
                         held[r..r + m].copy_from_slice(&title[r..r + m]);
-                        MERGED[1].fetch_add(1, Ordering::Relaxed);
-                        MERGED[2].fetch_add(m as u64, Ordering::Relaxed);
+                        merged_bytes += m;
+                    }
+                    if merged_runs != 0 {
+                        MERGED[1].fetch_add(merged_runs as u64, Ordering::Relaxed);
+                        MERGED[2].fetch_add(merged_bytes as u64, Ordering::Relaxed);
                     }
                 }
                 drop(before);

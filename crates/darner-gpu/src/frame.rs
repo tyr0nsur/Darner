@@ -131,14 +131,15 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// The next tick after now and after the last one a wait for `kind` ended
 /// on (an event happens once per tick: a wait woken a little early must not
 /// let the next one end on the same tick), and how long until it.
-fn next_tick(kind: u32) -> (u64, Duration, Duration) {
+fn next_tick(kind: u32) -> (u64, Duration, Duration, Instant) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
         interval: paced(SIXTIETH),
         first: 0,
     });
-    let elapsed = c.start.elapsed().as_nanos();
+    let sampled = Instant::now();
+    let elapsed = sampled.duration_since(c.start).as_nanos();
     let interval = c.interval;
     let interval_ns = interval.as_nanos().max(1);
     let tick =
@@ -148,6 +149,7 @@ fn next_tick(kind: u32) -> (u64, Duration, Duration) {
         tick,
         Duration::from_nanos(at.saturating_sub(elapsed) as u64),
         interval,
+        sampled,
     )
 }
 /// The last stretch of a wait to a tick that is spun rather than slept: a sleep overshoots by
@@ -162,14 +164,15 @@ fn sleep_spin_split(wait: Duration) -> (Duration, Duration) {
 }
 
 /// Waits `wait`: sleeps all but [`SPIN_MARGIN`], then spins to the deadline.
-fn sleep_then_spin(wait: Duration) {
+fn sleep_then_spin(sampled: Instant, wait: Duration) {
     if wait.is_zero() {
         return;
     }
-    let Some(deadline) = Instant::now().checked_add(wait) else {
+    let Some(deadline) = sampled.checked_add(wait) else {
         return;
     };
-    let (sleep, _) = sleep_spin_split(wait);
+    // Scheduling and tracing since next_tick already consumed part of this budget.
+    let (sleep, _) = sleep_spin_split(deadline.saturating_duration_since(Instant::now()));
     if !sleep.is_zero() {
         std::thread::sleep(sleep);
     }
@@ -193,7 +196,7 @@ pub(crate) extern "system" fn wait(
     darner_tracy::title_thread_name("title: waits for frame events");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
-    let (mut tick, mut wait, interval) = next_tick(kind);
+    let (mut tick, mut wait, interval, sampled) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A poll: its time is up before the clock's next tick can come.
     let _timed = crate::framewaits::call(if limit < interval {
@@ -215,7 +218,7 @@ pub(crate) extern "system" fn wait(
         std::thread::sleep(limit);
         TIMEOUT
     } else {
-        sleep_then_spin(wait);
+        sleep_then_spin(sampled, wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
@@ -282,7 +285,7 @@ mod cap_tests {
             (Duration::from_micros(15_167), super::SPIN_MARGIN)
         );
         let start = std::time::Instant::now();
-        super::sleep_then_spin(Duration::from_millis(5));
+        super::sleep_then_spin(std::time::Instant::now(), Duration::from_millis(5));
         assert!(start.elapsed() >= Duration::from_millis(5));
     }
 

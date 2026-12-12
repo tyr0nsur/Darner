@@ -1343,7 +1343,13 @@ static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
+    let map = shared.get_or_insert_with(HashMap::new);
+    if let Some(existing) = map.get(&p.key) {
+        return Arc::clone(existing);
+    }
+    let pending = Arc::new(p);
+    map.insert(pending.key.clone(), Arc::clone(&pending));
+    pending
 }
 
 /// Hands `p` to the workers unless it is queued or made, or one of its

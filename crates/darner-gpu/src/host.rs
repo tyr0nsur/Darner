@@ -101,6 +101,8 @@ pub(crate) struct Host {
     /// Per host queue, the value of `copy_fence` it was told to wait for
     /// last, or found reached ([`Host::behind_copies`]).
     copy_waited: Mutex<[u64; 2]>,
+    // Publish only after the wait is enqueued or the copy fence has completed.
+    copy_ready: [std::sync::atomic::AtomicU64; 2],
     /// Signalled on the graphics queue behind each send that maps chunks
     /// of the pieces' buffers ([`Host::geometry_tiles_sent`]): the last
     /// value signalled, and the value the copy queue was told to wait for
@@ -3309,6 +3311,7 @@ fn create() -> windows::core::Result<Host> {
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
             copy_waited: Mutex::new([0; 2]),
+            copy_ready: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
@@ -8646,6 +8649,9 @@ impl Host {
     fn behind_copies(&self, queue: usize) {
         self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
+        if self.copy_ready[queue].load(Ordering::Acquire) >= value {
+            return;
+        }
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
         if value <= waited[queue] {
             return;
@@ -8654,12 +8660,15 @@ impl Host {
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
         // SAFETY: a plain query.
         if unsafe { self.copy_fence.GetCompletedValue() } >= value {
+            self.copy_ready[queue].store(value, Ordering::Release);
             return;
         }
         // SAFETY: our queue and the copy queue's fence, at a value whose
         // signal is on the copy queue.
         if let Err(e) = unsafe { self.queues[queue].Wait(&self.copy_fence, value) } {
             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
+        } else {
+            self.copy_ready[queue].store(value, Ordering::Release);
         }
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
@@ -8791,7 +8800,10 @@ impl Host {
                     if !to_copy.is_empty() {
                         list.ResourceBarrier(&to_copy);
                     }
-                    for upload in &drained.uploads {
+                    for (i, upload) in drained.uploads.iter().enumerate() {
+                        if drained.uploads.get(i + 1).is_some_and(|next| upload.superseded_by(next)) {
+                            continue;
+                        }
                         let Some((buffer, copies)) = upload.copies() else { continue };
                         let Some(texture) = upload.hosted.made() else { continue };
                         for (subresource, footprint) in copies {
@@ -10573,6 +10585,9 @@ impl Host {
     /// so far ([`Host::order`]). `None` if there are none.
     fn flights<R>(&self, of: usize, floor: u64, f: impl FnOnce(&[(u64, Option<&Touch>)], u64) -> R) -> Option<R> {
         let latest = self.signalled[of].load(Ordering::Acquire);
+        if latest <= floor {
+            return None;
+        }
         let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)];
         // SAFETY: a plain query.
         let done = unsafe { self.fences[of].GetCompletedValue() };
@@ -10581,17 +10596,28 @@ impl Host {
             return None;
         }
         let line = line();
-        let flights: Vec<(u64, Option<&Touch>)> = line
-            .line
-            .iter()
-            .filter_map(|item| match item {
-                Late::Run(flight) if flight.queue == of && flight.fence > floor => Some((flight.fence, flight.touch_ref())),
-                _ => None,
-            })
-            .collect();
-        if flights.is_empty() {
+        // Most queues have only a handful of outstanding flights.
+        let mut inline = [(0u64, None); 8];
+        let mut n = 0;
+        let mut flights = line.line.iter().filter_map(|item| match item {
+            Late::Run(flight) if flight.queue == of && flight.fence > floor => Some((flight.fence, flight.touch_ref())),
+            _ => None,
+        });
+        for entry in flights.by_ref().take(inline.len()) {
+            inline[n] = entry;
+            n += 1;
+        }
+        if n == 0 {
             return None;
         }
+        let Some(next) = flights.next() else {
+            return Some(f(&inline[..n], waited));
+        };
+        let mut overflow = Vec::with_capacity(line.line.len());
+        overflow.extend_from_slice(&inline);
+        overflow.push(next);
+        overflow.extend(flights);
+        let flights = overflow;
         Some(f(&flights, waited))
     }
 
@@ -12358,7 +12384,7 @@ impl HostList {
         if copy.shape() != [1, 1, 1] {
             return None;
         }
-        let mut layout = copy.layouts().first()?.1;
+        let mut layout = copy.first_layout();
         for (held, _sub, stated) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             if std::sync::Arc::ptr_eq(held, copy) {
                 layout = *stated;
@@ -12502,11 +12528,11 @@ impl HostList {
         let Some(plane) = &twin.plane else { return };
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
-            crate::barriers::record_textures(&self.list, &[write]);
+            crate::barriers::record_known(&self.list7, &[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
             record_plane_pass(&self.list, &depth.texture, &plane.texture);
             self.own_use(plane, UNORDERED_ACCESS);
-            crate::barriers::record_textures(&self.list, &[back]);
+            crate::barriers::record_known(&self.list7, &[back]);
         });
         self.pass_state.store(true, Ordering::Relaxed);
     }
@@ -13464,7 +13490,23 @@ impl HostList {
 
     /// Keeps `object` alive until the list is reset.
     pub(crate) fn keep(&self, object: &impl Interface) {
+        Self::keep_locked(&mut self.deferred(), object);
+    }
+
+    pub(crate) fn keep_resources(&self, resources: &[ID3D12Resource]) {
         let mut deferred = self.deferred();
+        for resource in resources {
+            Self::keep_locked(&mut deferred, resource);
+        }
+    }
+
+    pub(crate) fn keep_pipeline(&self, pipeline: &impl Interface, root: &impl Interface) {
+        let mut deferred = self.deferred();
+        Self::keep_locked(&mut deferred, pipeline);
+        Self::keep_locked(&mut deferred, root);
+    }
+
+    fn keep_locked(deferred: &mut Deferred, object: &impl Interface) {
         // Once per list: a pipeline and its root signature are named at
         // every change of pipeline, and one hold keeps them.
         if deferred.kept_ids.insert(object.as_raw() as usize)
@@ -17505,8 +17547,15 @@ impl Host {
             let mut air = 0;
             let slot = if late() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
-                air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
-                p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
+                let mut available = None;
+                for (i, (_, flown)) in p.ahead.iter().enumerate() {
+                    if *flown > finished {
+                        air += 1;
+                    } else if available.is_none() {
+                        available = Some(i);
+                    }
+                }
+                available.or_else(|| {
                     let list = self.new_list().ok()?;
                     list.close();
                     p.ahead.push((list, 0));
@@ -17531,7 +17580,7 @@ impl Host {
                 read.extend(there);
                 unread.extend(from);
             }
-            crate::barriers::record_textures(list, &read);
+            crate::barriers::record_known(&copy.list7, &read);
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
             let drawn = !whole || !over.is_empty();
@@ -17593,7 +17642,7 @@ impl Host {
             // Diagnostics: rows for the pass recorder's flash detector.
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
-            crate::barriers::record_textures(list, &unread);
+            crate::barriers::record_known(&copy.list7, &unread);
             if let Some((before, after)) = to_present {
                 list.ResourceBarrier(&[transition(&back, before, after)]);
             }

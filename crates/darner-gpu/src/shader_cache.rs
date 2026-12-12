@@ -223,13 +223,24 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
-    debug_assert_eq!(input.len(), KEYED + container.len());
     let converter = Translate {
         id,
         translate,
         ran: AtomicBool::new(false),
     };
+    let flags = [u8::from(wave32), u8::from(diagnostics)];
+    let parts = [&build[..], &flags[..], &rules[..], container];
+    let path = cache.path_for(&darner_pipeline::CacheKey::from_parts(&converter, &parts));
+    if let Ok(bytes) = std::fs::read(&path) {
+        if let Some(shader) = decode(&bytes) {
+            HITS.fetch_add(1, Ordering::Relaxed);
+            tracing::trace!(path = %path.display(), "shader cache: from the cache");
+            return Ok(shader);
+        }
+    }
+    // Keep the existing conversion and corrupt-entry recovery on misses.
+    let input = parts.concat();
+    debug_assert_eq!(input.len(), KEYED + container.len());
     for _ in 0..2 {
         let path = cache
             .get_or_convert(&converter, &input)

@@ -954,7 +954,7 @@
         "setting.people_texture_limit.label": "Límite de textura de personas",
         "setting.pom_quality.about": "Calidad del mapeado de oclusión por paralaje.",
         "setting.pom_quality.label": "Calidad de oclusión por paralaje",
-        "setting.reflection_quality.about": "Calidad de los reflejos.",
+        "setting.reflection_quality.about": "Calidad de los reflejos. Con Ray Reconstruction, la parte de píxeles que traza un rayo de reflejo en cada fotograma: bajo un cuarto, medio la mitad (predeterminado), alto tres cuartos, ultra todos. Más alto es más limpio, más bajo es más rápido.",
         "setting.reflection_quality.label": "Calidad de reflejos",
         "setting.reflex.about": "El controlador empieza cada fotograma lo más tarde que la tarjeta lo admite, así lo que hace el mando se ve antes. Máximo también mantiene la tarjeta a su reloj más alto. Tarjetas NVIDIA.",
         "setting.reflex.label": "NVIDIA Reflex",

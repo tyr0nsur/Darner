@@ -956,7 +956,7 @@
         "setting.people_texture_limit.label": "Textures personnages",
         "setting.pom_quality.about": "Qualité du Parallax Occlusion Mapping.",
         "setting.pom_quality.label": "Qualité POM",
-        "setting.reflection_quality.about": "Qualité des reflets.",
+        "setting.reflection_quality.about": "Qualité des reflets. Avec Ray Reconstruction, la part des pixels qui tracent un rayon de reflet à chaque image : bas un quart, moyen la moitié (par défaut), haut trois quarts, ultra tous. Plus haut est plus propre, plus bas est plus rapide.",
         "setting.reflection_quality.label": "Qualité reflets",
         "setting.reflex.about": "Démarre la logique de jeu au plus tard pour réduire la latence. Boost maintient l'horloge max (NVIDIA).",
         "setting.reflex.label": "NVIDIA Reflex",

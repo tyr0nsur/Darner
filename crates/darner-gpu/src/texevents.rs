@@ -3578,6 +3578,13 @@ pub(crate) struct Upload {
 unsafe impl Send for Upload {}
 
 impl Upload {
+    // Only neighboring writes in the same drain, with the same complete
+    // subresource layout and a valid replacement. Holds remain unchanged.
+    pub(crate) fn superseded_by(&self, next: &Self) -> bool {
+        Arc::ptr_eq(&self.hosted, &next.hosted)
+            && matches!((&self.from, &next.from), (Some((_, _, a)), Some((_, _, b))) if Arc::ptr_eq(a, b))
+    }
+
     /// The upload memory it copies from, to hold until its submission
     /// finished.
     pub(crate) fn buffer(&self) -> Option<ID3D12Resource> {
@@ -3586,19 +3593,18 @@ impl Upload {
 
     /// The upload buffer, and per subresource of the host texture the
     /// footprint of its bytes in it.
-    pub(crate) fn copies(&self) -> Option<(&ID3D12Resource, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>)> {
+    pub(crate) fn copies(&self) -> Option<(&ID3D12Resource, impl Iterator<Item = (u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> + '_)> {
         let (buffer, offset, shape) = self.from.as_ref()?;
         let f = shape.footprints.get()?.as_ref()?;
         let copies = f
             .parts
             .iter()
             .zip(&f.subresources)
-            .map(|(p, &sub)| {
+            .map(move |(p, &sub)| {
                 let mut footprint = p.footprint;
                 footprint.Offset += offset;
                 (sub, footprint)
-            })
-            .collect();
+            });
         Some((buffer, copies))
     }
 }
@@ -3633,16 +3639,18 @@ pub(crate) fn take() -> Option<Drained> {
     // Every upload that waits has its bytes before it leaves the queue,
     // where a release of its memory still finds it: the drain reads those
     // the texture thread has not reached, and waits for the one it is in.
+    let mut unread = Vec::new();
     let (pending, mirrors, unbind) = loop {
-        let unread: Vec<Arc<Late>> = with_queue(|q| {
-            let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
-            q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
-        });
-        for late in &unread {
-            read_late(late, true);
-        }
+        // Inspect and detach ready uploads under one queue lock. Reads stay
+        // outside it, and the next iteration includes any newly queued work.
+        unread.clear();
         let taken = with_queue(|q| {
-            if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
+            for p in &q.uploads {
+                if matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading) {
+                    unread.push(p.late.clone());
+                }
+            }
+            if !unread.is_empty() {
                 return None;
             }
             if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
@@ -3653,7 +3661,11 @@ pub(crate) fn take() -> Option<Drained> {
         });
         match taken {
             Some(taken) => break taken?,
-            None => continue,
+            None => {
+                for late in &unread {
+                    read_late(late, true);
+                }
+            }
         }
     };
     add(DRAINS, 1);

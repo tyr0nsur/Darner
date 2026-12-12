@@ -956,7 +956,7 @@
         "setting.people_texture_limit.label": "Personen-Texturen",
         "setting.pom_quality.about": "Qualität des Parallax Occlusion Mapping.",
         "setting.pom_quality.label": "POM-Qualität",
-        "setting.reflection_quality.about": "Qualität von Reflexionen.",
+        "setting.reflection_quality.about": "Qualität von Reflexionen. Mit Ray Reconstruction der Anteil der Pixel, die pro Bild einen Reflexionsstrahl verfolgen: niedrig ein Viertel, mittel die Hälfte (Standard), hoch drei Viertel, ultra alle. Höher ist sauberer, niedriger schneller.",
         "setting.reflection_quality.label": "Reflexionsqualität",
         "setting.reflex.about": "Startet jeden Frame-Tick so spät wie möglich für geringere Eingabelatenz. Boost hält den höchsten Takt (NVIDIA).",
         "setting.reflex.label": "NVIDIA Reflex",
